@@ -56,7 +56,23 @@ static void gancho_audio(void) {
     g_audio_orig();
 }
 
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: SkipTitleOnWarmBoot también en frío) */
+static vita_fn g_titulo_orig;
+static void gancho_titulo(void) {
+    extern int pb_arranque_rapido_on(void);
+    uint32_t obj = r0, a5 = vita_read8(obj + 0xA5);
+    if (pb_arranque_rapido_on()) vita_write8(obj + 0xA5, 0);
+    g_titulo_orig();
+    printf("[arranque] SkipTitleOnWarmBoot: objeto 0x%08X, +0xA5 era %u -> devuelve %u\n", obj, a5, r0);
+    fflush(stdout);
+}
+#endif
 void port_hooks_init(void) {
+#ifdef __ANDROID__
+    g_titulo_orig = vita_dispatch_lookup(0x810393AE);
+    if (g_titulo_orig) vita_dispatch_override(0x810393AE, gancho_titulo);
+    printf("[arranque] gancho del título: %s\n", g_titulo_orig ? "instalado" : "no encontrado");
+#endif
     if (getenv("MLB15_GANCHOS_AUDIO")) {
         g_audio_orig = vita_dispatch_lookup(0x810061A4);
         if (g_audio_orig) vita_dispatch_override(0x810061A4, gancho_audio);

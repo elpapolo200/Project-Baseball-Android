@@ -83,6 +83,20 @@ void port_dormir_us(uint32_t us) {
 }
 void vita_hle_sceKernelDelayThread(void) {
     TRACE("sceKernelDelayThread");
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: sin los 5 s mínimos del aviso) */
+    {   /* sub_81001B7A duerme hasta que el arranque lleve 5 s (5 001 000 us menos lo que ya pasó): era el tiempo
+         * mínimo del aviso de epilepsia, que con los logos sí se cumplía. Sin logos es pantalla negra: se salta
+         * una vez, solo en el hilo principal, en los primeros 30 s. */
+        extern int pb_arranque_rapido_on(void);
+        extern const char *port_current_thread_name(void);
+        static uint64_t t0; static int hecho;
+        uint64_t a = now_us(); if (!t0) t0 = a;
+        if (!hecho && r0 >= 1000000u && r0 <= 5001000u && a - t0 < 30000000ull && pb_arranque_rapido_on()) {
+            const char *t = port_current_thread_name();
+            if (t && !strcmp(t, "main")) { hecho = 1; printf("[arranque] pausa de %u us del hilo principal saltada\n", r0); r0 = 0; return; }
+        }
+    }
+#endif
     {   /* MLB15_DELAY_TRAZA=1: duraciones pedidas por hilo (cada 2000 llamadas) */
         static int on = -1;
         if (on < 0) on = getenv("MLB15_DELAY_TRAZA") ? 1 : 0;

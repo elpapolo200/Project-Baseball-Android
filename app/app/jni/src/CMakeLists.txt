@@ -32,6 +32,7 @@ target_include_directories(main PRIVATE
     ${PORT}/v3k/include ${PORT}/v3k/src ${GL} ${GL}/SPIRV ${PORT}/deps/fmt/include
     ${CMAKE_SOURCE_DIR}/SDL/include)
 target_compile_definitions(main PRIVATE VITA_CPU_REMOTA _GNU_SOURCE spv=v3kspv FMT_HEADER_ONLY NOMINMAX)
+# (2026-12-13) Probado -march=armv8.2-a (atómicas LSE): sin ganancia en A/B alterno (PLAN_OPTIMIZACION, fase 2a).
 target_compile_options(main PRIVATE -O2 -w -fno-strict-aliasing
     $<$<COMPILE_LANGUAGE:CXX>:-std=c++20 -fexceptions -frtti>)
 set_source_files_properties(${PORT}/host/main.c PROPERTIES COMPILE_DEFINITIONS main=port_main)

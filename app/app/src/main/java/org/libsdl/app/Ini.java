@@ -18,7 +18,21 @@ public class Ini {
     public static final String RUTA = CARPETA + "/ProjectBaseball.ini";
     private final List<String> l = new ArrayList<>();
 
+    /* .nomedia en la carpeta: sin esto la galería del teléfono enseña los ~280 PNG del juego (páginas del manual de
+     * sce_sys/manual, iconos de partidas guardadas de PSP2/SAVEICON y PREVICON). */
+    private static boolean nomediaHecho;
+    public static void sinGaleria() {
+        if (nomediaHecho) return;
+        try {
+            File d = new File(CARPETA);
+            if (!d.isDirectory()) return;
+            File f = new File(d, ".nomedia");
+            if (f.exists() || f.createNewFile()) nomediaHecho = true;
+        } catch (Exception e) { /* sin permiso todavía: se reintenta la próxima vez */ }
+    }
+
     public Ini() {
+        sinGaleria();
         try (BufferedReader r = new BufferedReader(new InputStreamReader(new FileInputStream(RUTA), StandardCharsets.UTF_8))) {
             String s;
             while ((s = r.readLine()) != null) l.add(s.startsWith("﻿") ? s.substring(1) : s);

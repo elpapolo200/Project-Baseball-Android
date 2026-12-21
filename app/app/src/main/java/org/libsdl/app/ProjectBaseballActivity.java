@@ -64,7 +64,10 @@ public class ProjectBaseballActivity extends SDLActivity {
         try {
             Ini ini = new Ini();
             int hz = ini.getInt("android", "hz", 0);
-            if (hz <= 0) hz = 30;   /* el juego va siempre a 30 FPS en Android */
+            if (hz <= 0) {   /* 30 FPS; 40 a 120 Hz (3 refrescos por fotograma); 60 experimental */
+                int f = ini.getInt("android", "fps", 30);
+                hz = f >= 50 ? 60 : f >= 35 ? 120 : 30;
+            }
             android.view.Display d = getWindowManager().getDefaultDisplay();
             android.view.Display.Mode actual = d.getMode(), mejor = null;
             for (android.view.Display.Mode m : d.getSupportedModes()) {

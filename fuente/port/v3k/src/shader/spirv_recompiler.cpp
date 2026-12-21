@@ -28,6 +28,12 @@
 #include <shader/gxp_parser.h>
 #include <shader/usse_translator_entry.h>
 #include <shader/usse_translator_types.h>
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p48 (datos en UBO) */
+extern "C" int pb_v3k_ubo(void);
+#define PB_SC_DATOS (pb_v3k_ubo() ? spv::StorageClassUniform : spv::StorageClassStorageBuffer)
+#else
+#define PB_SC_DATOS spv::StorageClassStorageBuffer
+#endif
 #include <util/fs.h>
 #include <util/log.h>
 #include <SPIRV/GLSL.std.450.h>
@@ -838,7 +844,7 @@ static void copy_uniform_block_to_register(spv::Builder &builder, spv::Id sa_ban
     int start_in_vec4_granularity = start / 4;
 
     for (int k = 0; k < vec4_count; k++) {
-        spv::Id to_copy = utils::create_access_chain(builder, spv::StorageClassStorageBuffer, block, { builder.makeIntConstant(k) });
+        spv::Id to_copy = utils::create_access_chain(builder, PB_SC_DATOS, block, { builder.makeIntConstant(k) });
         to_copy = builder.createLoad(to_copy, spv::NoPrecision);
         spv::Id dest = utils::create_access_chain(builder, spv::StorageClassPrivate, sa_bank, { builder.makeIntConstant(k + start_in_vec4_granularity) });
 
@@ -965,11 +971,11 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
             b.addDecoration(buffer_container_type, spv::DecorationGLSLShared);
         }
 
-        spv_params.buffer_container = b.createVariable(spv::NoPrecision, spv::StorageClassStorageBuffer, buffer_container_type,
+        spv_params.buffer_container = b.createVariable(spv::NoPrecision, PB_SC_DATOS, buffer_container_type,
             is_vert ? "vertexData" : "fragmentData");
 
         b.addDecoration(spv_params.buffer_container, spv::DecorationRestrict);
-        b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);
+        if (!pb_v3k_ubo()) b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);
         const int ssbo_binding = (is_vert ? 0 : 1) + (translation_state.is_vulkan ? 2 : 0);
         b.addDecoration(spv_params.buffer_container, spv::DecorationBinding, ssbo_binding);
         if (translation_state.is_vulkan)
@@ -1131,7 +1137,7 @@ static SpirvShaderParameters create_parameters(spv::Builder &b, const SceGxmProg
                 usse::utils::buffer_address_access(b, spv_params, utils, features, dest, 0, b.makeIntConstant(0), sizeof(uint32_t), copy_size, host_idx);
             } else {
                 const uint32_t reg_block_size_in_f32v = std::min<uint32_t>(buffer.reg_block_size + 3, REG_SA_COUNT) / 4;
-                const auto spv_buffer = utils::create_access_chain(b, spv::StorageClassStorageBuffer, spv_params.buffer_container,
+                const auto spv_buffer = utils::create_access_chain(b, PB_SC_DATOS, spv_params.buffer_container,
                     { b.makeIntConstant(spv_params.buffers.at(host_idx).index_in_container) });
                 copy_uniform_block_to_register(b, spv_params.uniforms, spv_buffer, ite_copy, buffer.reg_start_offset, reg_block_size_in_f32v);
             }

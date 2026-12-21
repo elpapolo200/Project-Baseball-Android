@@ -568,6 +568,18 @@ static void poll_backoff(void) {
     else { t_failed_polls = 0; Sleep(1); }
 }
 
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p52 (tope de la espera de los semáforos sondeados) */
+static DWORD pb_sema_ms(unsigned n) {
+    static int tope = -1;
+    if (tope < 0) {
+        const char *e = getenv("PB_SEMA_TOPE");
+        tope = e && *e ? atoi(e) : 4;
+        if (tope < 1) tope = 1;
+        printf("[sema] tope de espera de los sondeos: %d ms\n", tope);
+    }
+    return n < 3 ? 1 : n < 40 ? 2 : (DWORD)tope;
+}
+#endif
 void vita_hle_sceKernelWaitSema(void) {
     KObj *o = obj_get(r0, OBJ_SEMA);
     if (!o) { r0 = ERR_UNKNOWN_UID; return; }
@@ -577,7 +589,7 @@ void vita_hle_sceKernelWaitSema(void) {
     while (o->count < need) {
 #ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (sondeo que duerme en la variable de condición) */
         if (ms == 0) {
-            SleepConditionVariableCS(&o->cv, &o->cs, ++t_failed_polls < 3 ? 1 : t_failed_polls < 40 ? 2 : 4);
+            SleepConditionVariableCS(&o->cv, &o->cs, pb_sema_ms(++t_failed_polls));
             if (o->count >= need) break;
             LeaveCriticalSection(&o->cs);
             r0 = ERR_WAIT_TIMEOUT;

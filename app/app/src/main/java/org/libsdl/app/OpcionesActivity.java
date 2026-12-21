@@ -75,11 +75,13 @@ public class OpcionesActivity extends Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().getDecorView().setBackgroundColor(FONDO);
+        try { en = ingles(new Ini()); Fallos.avisar(this, en); } catch (Throwable e) { }   /* último cierre anormal, si lo hubo */
     }
 
     @Override
     protected void onResume() {
         super.onResume();
+        Vita3K.olvidar();   /* al volver (p. ej. de Vita3K tras «Decrypt All SELF») se busca otra vez */
         construir();   /* al volver de dar el permiso se relee todo */
     }
 
@@ -118,7 +120,7 @@ public class OpcionesActivity extends Activity {
         res = clamp(ini.getInt("video", "resolucion", 1), 1, 2);
         /* segmento: 0 = x1, 1 = x1,5 ([video] media=1), 2 = x2 */
         res = res >= 2 ? 2 : (ini.getInt("video", "media", 0) != 0 ? 1 : 0);
-        fps = 30;   /* fijo en Android */
+        fps = 30;   /* [video] fps_max: el ritmo real lo da [android] fps */
         verFps = ini.getInt("video", "mostrar_fps", 0) != 0;
         verTemp = ini.getInt("video", "mostrar_temp", 1) != 0;
         brillo = clamp(ini.getInt("video", "brillo", 85), 50, 120);
@@ -127,8 +129,8 @@ public class OpcionesActivity extends Activity {
         suavizado = ini.getInt("video", "suavizado", 1) != 0;
         sombras = ini.getInt("video", "sombra_jugadores", 1) != 0;
         jugAlta = ini.getInt("video", "jugadores_alta", 1) != 0;
-        /* segmento: 0 = sin público, 1 = cartón ([android] publico=2), 2 = completo (publico=1) */
-        { int p = ini.getInt("android", "publico", 0); publico = p == 2 ? 1 : p == 1 ? 2 : 0; }
+        /* segmento: 0 = sin público, 1 = cartón ([android] publico=2; el 3 «reducido» solo a mano, se muestra como cartón), 2 = completo (publico=1) */
+        { int p = ini.getInt("android", "publico", 0); publico = p == 2 || p == 3 ? 1 : p == 1 ? 2 : 0; }
         botones = ini.getInt("pantalla_tactil", "botones", 1) != 0;
         tamBotones = clamp(ini.getInt("pantalla_tactil", "tamano", 100), 70, 140);
         opacidad = clamp(ini.getInt("pantalla_tactil", "opacidad", 80), 20, 100);
@@ -194,7 +196,6 @@ public class OpcionesActivity extends Activity {
         c1.addView(gr);
         c1.addView(segmento(t("Resolución interna", "Internal resolution"), new String[] { "x1", "x1,5", "x2" }, res, i -> res = i,
                             t("x1 = como la Vita (recomendado). x1,5 = algo más nítido y calienta un poco más. x2 = lo más nítido, pero la GPU trabaja el doble y calienta más.", "x1 = like the Vita (recommended). x1.5 = a bit sharper, slightly warmer. x2 = sharpest, but the GPU works twice as hard and gets hotter.")));
-        /* El juego va siempre a 30 FPS en Android (sin opción): la Vita lo hacía a 30 y a 60 solo calienta */
         c1.addView(deslizador(t("Brillo", "Brightness"), 50, 120, brillo, "%", v -> brillo = v));
         c1.addView(deslizador(t("Nitidez", "Sharpness"), 0, 100, nitidez, "%", v -> nitidez = v));
         c1.addView(deslizador(t("Ampliar imagen (recorta arriba y abajo)", "Zoom image (crops top and bottom)"), 100, 125, zoom, "%", v -> zoom = v));
@@ -338,7 +339,17 @@ public class OpcionesActivity extends Activity {
     private static int clamp(int v, int a, int b) { return v < a ? a : v > b ? b : v; }
 
     /* Comprueba lo que necesita el juego en la carpeta ProjectBaseball (igual que launcher_android.c). */
+    /* Un error al comprobar (p. ej. una carpeta rara en otro móvil) no debe cerrar la app: se enseña y ya. */
     private boolean comprobar() {
+        try { return comprobar0(); }
+        catch (Throwable e) {
+            android.util.Log.e("ProjectBaseball", "comprobar", e);
+            estado.setText(t("✗ Error al comprobar los archivos: ", "✗ Error checking the files: ") + e);
+            estado.setTextColor(MAL);
+            return false;
+        }
+    }
+    private boolean comprobar0() {
         if (!permiso()) {
             estado.setText(t("✗ Falta el permiso «Acceso a todos los archivos» (toca JUGAR para darlo).", "✗ Missing \"All files access\" permission (tap PLAY to grant it)."));
             estado.setTextColor(MAL);
@@ -356,18 +367,34 @@ public class OpcionesActivity extends Activity {
                 claro = f.read(m) == 4 && m[0] == 'P' && m[1] == 'S' && m[2] == 'A' && m[3] == 'R';
             } catch (Exception e) { claro = false; }
         }
-        sb.append(arcOk ? (claro ? t("✓ Carpeta del juego (PCSA00511)", "✓ Game folder (PCSA00511)") : t("✗ PCSA00511 está CIFRADA (usa la de Vita3K)", "✗ PCSA00511 is ENCRYPTED (use the Vita3K one)")) : t("✗ Falta la carpeta PCSA00511", "✗ PCSA00511 folder missing"));
+        boolean deVita3K = false;
+        if (!(arcOk && claro)) {   /* ¿MLB 15 instalado en Vita3K? se usa su carpeta tal cual (sin copiar) */
+            Vita3K.buscar();
+            if (Vita3K.juego != null) {
+                ini.set("juego", "carpeta", Vita3K.juego.getPath());
+                ini.guardar();
+                arcOk = claro = deVita3K = true;
+            }
+        }
+        if (deVita3K) sb.append(t("✓ Carpeta del juego (de Vita3K)", "✓ Game folder (from Vita3K)"));
+        else sb.append(arcOk ? (claro ? t("✓ Carpeta del juego (PCSA00511)", "✓ Game folder (PCSA00511)") : t("✗ PCSA00511 está CIFRADA (usa la de Vita3K)", "✗ PCSA00511 is ENCRYPTED (use the Vita3K one)")) : t("✗ Falta la carpeta PCSA00511", "✗ PCSA00511 folder missing"));
         todo &= arcOk && claro;
         File elf = new File(Ini.CARPETA + "/eboot.elf");
         String nota = null;
         if (elf.length() <= 1000000) {   /* sin eboot.elf: convertir un eboot.bin descifrado si está a mano */
             File bin = Eboot.buscar();
+            boolean binV3K = false;
+            if (bin == null) { Vita3K.buscar(); bin = Vita3K.eboot; binV3K = bin != null; }
             if (bin != null) {
+                final String origen = binV3K ? "Vita3K" : bin.getName();
                 try (FileInputStream in = new FileInputStream(bin)) {
                     String e = Eboot.aElf(Eboot.leer(in), elf, en);
-                    nota = e == null ? t("     ✓ eboot (convertido de " + bin.getName() + ")", "     ✓ eboot (converted from " + bin.getName() + ")") : "     ✗ " + e;
+                    nota = e == null ? t("     ✓ eboot (convertido de " + origen + ")", "     ✓ eboot (converted from " + origen + ")") : "     ✗ " + e;
                 } catch (Exception ex) { nota = "     ✗ " + ex; }
-            } else if (Eboot.cifrado() != null)
+            } else if (Vita3K.ebootCif != null)
+                nota = t("     ✗ falta el eboot: en Vita3K mantén pulsado MLB 15 → «Decrypt All SELF» y vuelve aquí",
+                         "     ✗ eboot missing: in Vita3K long-press MLB 15 → \"Decrypt All SELF\" and come back");
+            else if (Eboot.cifrado() != null)
                 nota = t("     ✗ el eboot.bin está CIFRADO: toca «Elegir eboot.bin» y elige el descifrado de Vita3K",
                          "     ✗ eboot.bin is ENCRYPTED: tap \"Choose eboot.bin\" and pick the decrypted one from Vita3K");
         }
@@ -381,6 +408,11 @@ public class OpcionesActivity extends Activity {
         else if (PreparacionActivity.faltaPreparar(this))
             sb.append(t("     ○ el juego se preparará al tocar JUGAR (solo la primera vez)", "     ○ the game will be prepared when you tap PLAY (first time only)"));
         else sb.append(t("     ✓ juego preparado", "     ✓ game prepared"));
+        if (!todo && !(arcOk && claro) && Vita3K.instalado(this))
+            sb.append(t("\nVita3K está instalado pero no veo MLB 15: si su carpeta está en Android/data, Android no deja leerla. "
+                        + "En Vita3K cambia la carpeta del emulador a la memoria interna (p. ej. «Vita3K») o copia PCSA00511 a ProjectBaseball.",
+                        "\nVita3K is installed but MLB 15 was not found: if its folder is in Android/data, Android blocks reading it. "
+                        + "In Vita3K move the emulator folder to internal storage (e.g. \"Vita3K\") or copy PCSA00511 to ProjectBaseball."));
         if (!todo) sb.append(t("\nTodo va en la memoria interna, carpeta ProjectBaseball (junto a Download, DCIM...).", "\nEverything goes in internal storage, ProjectBaseball folder (next to Download, DCIM...)."));
         estado.setText(sb.toString());
         estado.setTextColor(todo ? OK : MAL);
@@ -391,8 +423,10 @@ public class OpcionesActivity extends Activity {
         ini.setInt("video", "resolucion", res == 2 ? 2 : 1);
         ini.setInt("video", "media", res == 1 ? 1 : 0);
         ini.setInt("video", "fps_max", fps);
+        ini.setInt("android", "fps", 30);   /* siempre 30 como la Vita: 40 FPS quitado el 2026-12-06 (CPU a 77 °C) */
         ini.setInt("video", "mostrar_fps", verFps ? 1 : 0);
         ini.setInt("video", "mostrar_temp", verTemp ? 1 : 0);
+        ini.setInt("android", "arranque_rapido", 1);   // siempre directo al menú (sin opción en pantalla)
         ini.setInt("video", "brillo", brillo);
         ini.setInt("video", "nitidez", nitidez);
         ini.setInt("video", "zoom", zoom);

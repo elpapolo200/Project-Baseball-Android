@@ -1673,11 +1673,33 @@ static void player_shadow(Ctx *c, const VProg *v, const FProg *f, const GpuDraw 
     gpu_draw(&d, g_shadow, nv, g_tri, nt);
 }
 
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p53 (caché de índices) */
+static int g_pb_rango;              /* índices en rango compacto: g_vsrc[i] = g_pb_rlo + i y g_idx = original - g_pb_rlo */
+static uint32_t g_pb_rlo;
+static int g_ic_pend, g_ic_hit;     /* índices en la caché de la GPU: g_idx/g_vsrc aún sin rellenar */
+static const uint8_t *g_ic_ip;
+static int g_ic_u32;
+static uint32_t g_ic_n, g_ic_nvb, g_ic_ni;
+extern int gpu_ic_busca(const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype, uint32_t *lo, uint32_t *hi, uint32_t *ni);
+extern void gpu_ic_usar(int32_t vtx);
+/* Para los caminos que sí usan g_idx/g_vsrc (no crudos, genérico, sombras). */
+static void pb_ic_materializa(void) {
+    if (!g_ic_pend) return;
+    g_ic_pend = 0;
+    uint32_t lo = g_pb_rlo;
+    for (uint32_t i = 0; i < g_ic_nvb; i++) g_vsrc[i] = lo + i;
+    if (g_ic_u32) { for (uint32_t i = 0; i < g_ic_n; i++) { uint32_t x; memcpy(&x, g_ic_ip + 4 * i, 4); g_idx[i] = x - lo; } }
+    else { const uint16_t *h16 = (const uint16_t *)g_ic_ip; for (uint32_t i = 0; i < g_ic_n; i++) g_idx[i] = (uint32_t)h16[i] - lo; }
+}
+#endif
 /* Índices g_idx (icount por instancia) a lista de triángulos en g_tri (tiras y
  * abanicos en la CPU); las demás instancias repiten los triángulos sobre su
  * copia de vértices. Devuelve el número de índices. */
 static uint32_t build_tris(uint32_t ptype, uint32_t icount, uint32_t nvb, uint32_t ninst) {
     uint32_t nt = 0;
+#ifdef __ANDROID__
+    pb_ic_materializa();
+#endif
     if (ptype == 0) { nt = icount / 3 * 3; memcpy(g_tri, g_idx, nt * 4); }
     else if (ptype == 3) {
         for (uint32_t i = 0; i + 2 < icount; i++) {
@@ -2100,6 +2122,25 @@ static int v3k_build(uint32_t gxp, const V3kHints *h, int *mod, V3kInfo **out) {
         snprintf(path, sizeof(path), "%s/%08X.gxp", dump, gxp);
         if ((fp = fopen(path, "wb"))) { fwrite(p, 1, size, fp); fclose(fp); }
     }
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p49 (PB_SPV_CARGA=carpeta: SPIR-V sustituto por programa) */
+    {
+        const char *carga = env_cached("PB_SPV_CARGA");
+        if (carga) {
+            char ruta[512]; snprintf(ruta, sizeof(ruta), "%s/%08X.spv", carga, gxp);
+            FILE *fc = fopen(ruta, "rb");
+            if (fc) {
+                fseek(fc, 0, SEEK_END); long t = ftell(fc); fseek(fc, 0, SEEK_SET);
+                uint32_t *alt = t > 20 ? (uint32_t *)malloc((size_t)t) : NULL;
+                if (alt && fread(alt, 1, (size_t)t, fc) == (size_t)t && alt[0] == 0x07230203u) {
+                    int m2 = gpu_module(alt, (size_t)t / 4);
+                    if (m2) { static int nc; if (nc++ < 3 || tr()) printf("[v3k] gxp 0x%08X: SPIR-V de %s (%ld B, antes %zu B)\n", gxp, carga, t, n * 4);
+                              v3k_free(spv); free(alt); fclose(fc); g_real_ok++; *mod = m2; *out = info; return 1; }
+                }
+                free(alt); fclose(fc);
+            }
+        }
+    }
+#endif
     int m = gpu_module(spv, n);
     v3k_free(spv);
     if (!m) {
@@ -2356,6 +2397,113 @@ static int crudo_permitido(void) {
                        env_cached("MLB15_ESCENA_VERTICES") || env_cached("MLB15_VFMT_TRAZA"));
     return ok;
 }
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p54 (vértices reempaquetados) */
+extern uint32_t gpu_vc_gen(void);
+extern void gpu_vc_pide_vaciar(void);
+#define RE_SIZE (32u << 20)
+#define RE_ENT  8192
+typedef struct { uint8_t n, stride; struct { uint8_t fmt, comps, off; uint16_t src; } a[16]; } ReForma;
+typedef struct { const uint8_t *p; uint32_t span, stride, forma, off, chk, estable, cambios; uint64_t hash; uint8_t dinamico; } ReEnt;
+static ReEnt g_re[RE_ENT];
+static uint8_t *g_re_mem;
+static uint32_t g_re_off, g_re_gen_llena;
+static int g_re_llena;
+static unsigned long g_re_si, g_re_no, g_re_din;
+static int re_activo(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PB_SIN_REEMPAQUE");
+        on = !(e && *e == '1') && (g_re_mem = (uint8_t *)malloc(RE_SIZE)) != NULL;
+        printf("[reempaque] vértices reempaquetados: %s\n", on ? "sí" : "no");
+    }
+    return on;
+}
+static uint64_t re_hash(const uint8_t *p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h ^ (h >> 32);
+}
+/* w = 1.0 en cada formato GXM (lo que ponía el camino viejo en el componente que falta) */
+static void re_uno(uint8_t fmt, uint8_t *d) {
+    static const uint16_t u[9] = { 1, 1, 1, 1, 255, 127, 65535, 32767, 0x3C00 };
+    if (fmt == 9) { float f = 1.0f; memcpy(d, &f, 4); }
+    else if (comp_size(fmt) == 1) d[0] = (uint8_t)u[fmt];
+    else memcpy(d, &u[fmt], 2);
+}
+/* A qué se pasa un atributo: *df/*dc formato y componentes de destino. 0 copia, 1 copia con w = 1, 2 a F16, 3 a F32. */
+static int re_destino(uint8_t fmt, int comps, uint8_t *df, uint8_t *dc) {
+    *df = fmt; *dc = (uint8_t)comps;
+    if (gpu_vfmt_ok(fmt, (uint8_t)comps)) return 0;
+    if (comps == 3 && gpu_vfmt_ok(fmt, 4)) { *dc = 4; return 1; }
+    if (fmt <= 1) { *df = 8; *dc = comps <= 2 ? 2 : 4; return 2; }
+    *df = 9;
+    return 3;
+}
+static uint16_t re_h16(int v) {   /* entero de -128..255 a F16, exacto */
+    uint32_t s = v < 0 ? 0x8000u : 0u, a = (uint32_t)(v < 0 ? -v : v), e = 0;
+    if (!a) return 0;
+    while (a >> (e + 1)) e++;
+    return (uint16_t)(s | (e + 15u) << 10 | ((a << (10u - e)) & 0x3FFu));
+}
+/* [p, p + span*stride) (los últimos need bytes del último registro) con la forma fo; NULL: camino viejo. */
+static const uint8_t *re_busca(const uint8_t *p, uint32_t span, uint32_t stride, uint32_t need, const ReForma *fo) {
+    extern unsigned port_display_frames(void);
+    if (g_re_llena) {   /* llena: se empieza de cero cuando la caché de vértices ya se vació (las direcciones se repiten) */
+        if (gpu_vc_gen() == g_re_gen_llena) return NULL;
+        memset(g_re, 0, sizeof(g_re)); g_re_off = 0; g_re_llena = 0;
+    }
+    uint32_t fr = port_display_frames(), forma = (uint32_t)re_hash((const uint8_t *)fo, sizeof(*fo));
+    size_t nb = (size_t)(span - 1) * stride + need;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[reempaque] aciertos %lu, conversiones %lu, dinamicos %lu, usado %u KB\n", g_re_si, g_re_no, g_re_din, g_re_off >> 10); }
+    uint32_t h = (uint32_t)(((uintptr_t)p ^ (uint64_t)span * 2654435761u ^ forma) * 0x9E3779B97F4A7C15ull >> 40) & (RE_ENT - 1);
+    ReEnt *e = NULL, *libre = NULL;
+    for (uint32_t k = 0; k < 8; k++) {
+        ReEnt *c = &g_re[(h + k) & (RE_ENT - 1)];
+        if (c->p == p && c->span == span && c->stride == stride && c->forma == forma) { e = c; break; }
+        if (!c->p && !libre) libre = c;
+    }
+    uint64_t x;
+    if (e) {
+        if (e->dinamico) { g_re_din++; return NULL; }
+        if (fr == e->chk) { g_re_si++;   /* p57 */ return g_re_mem + e->off; }
+        x = re_hash(p, nb);
+        e->chk = fr;
+        if (x == e->hash) { e->estable++; g_re_si++; return g_re_mem + e->off; }
+        e->estable = 0;
+        if (++e->cambios >= 3) { e->dinamico = 1; g_re_din++; return NULL; }
+    } else {
+        e = libre ? libre : &g_re[h];
+        memset(e, 0, sizeof(*e));
+        x = re_hash(p, nb);
+    }
+    uint32_t off = (g_re_off + 15u) & ~15u;
+    size_t tam = (size_t)span * fo->stride;
+    if (off + tam > RE_SIZE) { e->p = NULL; g_re_llena = 1; g_re_gen_llena = gpu_vc_gen(); gpu_vc_pide_vaciar(); return NULL; }
+    uint8_t *dst = g_re_mem + off;
+    memset(dst, 0, tam);
+    for (uint32_t k = 0; k < fo->n; k++) {
+        uint32_t cs = comp_size(fo->a[k].fmt), comps = fo->a[k].comps & 15u, m = cs * comps;
+        int modo = fo->a[k].comps >> 4;
+        for (uint32_t i = 0; i < span; i++) {
+            uint8_t *d = dst + (size_t)i * fo->stride + fo->a[k].off;
+            const uint8_t *o = p + (size_t)i * stride + fo->a[k].src;
+            if (modo <= 1) {
+                memcpy(d, o, m);
+                if (modo) re_uno(fo->a[k].fmt, d + m);
+            } else if (modo == 2) {   /* lo que falta: y, z = 0 y w = 1, como el camino viejo */
+                uint16_t h[4] = { 0, 0, 0, 0x3C00 };
+                for (uint32_t q = 0; q < comps; q++) h[q] = re_h16(fo->a[k].fmt ? (int)(int8_t)o[q] : (int)o[q]);
+                memcpy(d, h, comps <= 2 ? 4u : 8u);
+            } else for (uint32_t q = 0; q < comps; q++) { float x = read_comp(o, fo->a[k].fmt, (int)q); memcpy(d + 4 * q, &x, 4); }
+        }
+    }
+    e->p = p; e->span = span; e->stride = stride; e->forma = forma; e->off = off; e->chk = fr; e->hash = x;
+    g_re_off = off + (uint32_t)tam; g_re_no++;
+    return dst;
+}
+#endif
 /* Devuelve 1 (vértices en el orden de g_vsrc), 2 (rango seguido [*lo..maxsrc] copiado de una vez:
  * los índices se renumeran a original - *lo) o 0 (camino viejo). */
 static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t streams[16], uint32_t nloc, uint32_t nvb,
@@ -2367,6 +2515,7 @@ static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t strea
     int smap[16];
     uint8_t bstream[GPU_VLAY_MAXB];
     uint32_t need[GPU_VLAY_MAXB] = { 0 };
+    uint32_t pb_re = 0;   /* p54: bindings que hay que reempaquetar */
     for (int i = 0; i < 16; i++) smap[i] = -1;
     for (uint32_t k = 0; k < vi->nattr; k++) {
         const V3kAttr *va = &vi->attr[k];
@@ -2378,9 +2527,18 @@ static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t strea
         uint32_t nl = va->loc + va->nloc > nloc ? nloc - va->loc : va->nloc;
         int comps = a->comps < va->comps ? a->comps : va->comps;
         if (comps > (int)nl * 4) comps = (int)nl * 4;
-        if (comps < 1 || comps > 4 || a->format > 9 || !gpu_vfmt_ok(a->format, (uint8_t)comps)) { g_crudo_por[2]++; return 0; }
+        int pb_malo = 0;
+#ifdef __ANDROID__   /* p54: formato no admitido (3 componentes) o registro desalineado: se reempaqueta el flujo */
+        if (comps >= 1 && comps <= 4 && a->format <= 9 && re_activo()) {
+            uint8_t df, dc;
+            uint32_t st = v->stride[a->stream], c1 = comp_size(a->format);
+            pb_malo = (re_destino(a->format, comps, &df, &dc) || a->offset % c1 || st % c1) && gpu_vfmt_ok(df, dc) &&
+                      st && st <= 2048 && a->offset <= 2047 && !(v->index_source[a->stream] & 2);
+        }
+#endif
+        if (!pb_malo && (comps < 1 || comps > 4 || a->format > 9 || !gpu_vfmt_ok(a->format, (uint8_t)comps))) { g_crudo_por[2]++; return 0; }
         uint32_t stride = v->stride[a->stream], cs = comp_size(a->format);
-        if (a->offset % cs || stride % cs || stride > 2048 || a->offset > 2047) { g_crudo_por[3]++; return 0; }
+        if (!pb_malo && (a->offset % cs || stride % cs || stride > 2048 || a->offset > 2047)) { g_crudo_por[3]++; return 0; }
         int per_inst = (v->index_source[a->stream] & 2) != 0;
         uint32_t nsrc = per_inst ? ninst : maxsrc + 1;
         if (!vita_mem_ptr(streams[a->stream] + a->offset, (nsrc - 1) * stride + cs * (uint32_t)comps)) continue;   /* como antes: valor por defecto */
@@ -2390,6 +2548,7 @@ static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t strea
             b = smap[a->stream] = lay->nbind++;
             lay->stride[b] = (uint16_t)stride; lay->inst[b] = (uint8_t)per_inst; bstream[b] = (uint8_t)a->stream;
         }
+        if (pb_malo) pb_re |= 1u << b;
         uint32_t end = a->offset + cs * (uint32_t)comps;
         if (end > need[b]) need[b] = end;
         if (lay->loc_bind[va->loc] != 0xFF) { g_crudo_por[5]++; return 0; }   /* dos atributos en la misma location */
@@ -2401,11 +2560,45 @@ static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t strea
      * Si el hueco es pequeño se copia [lo..maxsrc] de una vez (una llamada por flujo en vez de una
      * por vértice). */
     uint32_t lo = maxsrc;
+#ifdef __ANDROID__
+    if (g_pb_rango) lo = g_pb_rlo; else   /* p53 */
+#endif
     for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] < lo) lo = g_vsrc[i];
     uint32_t span = maxsrc - lo + 1;
     int rango = span <= nvb + nvb / 2 + 16;
     *lo_out = lo;
+#ifdef __ANDROID__   /* p54 */
+    const uint8_t *pb_dat[GPU_VLAY_MAXB] = { 0 };
+    if (pb_re) {
+        if (!rango) { g_crudo_por[9]++; return 0; }
+        for (uint32_t b = 0; b < lay->nbind; b++) {
+            if (!(pb_re >> b & 1)) continue;
+            uint32_t st = lay->stride[b], o = 0;
+            if (st < need[b]) { g_crudo_por[6]++; return 0; }
+            const uint8_t *base = (const uint8_t *)vita_mem_ptr(streams[bstream[b]], maxsrc * st + need[b]);
+            if (!base) { g_crudo_por[8]++; return 0; }
+            ReForma fo; memset(&fo, 0, sizeof(fo));
+            for (uint32_t l = 0; l < nloc && l < 16; l++) {
+                if (lay->loc_bind[l] != b) continue;
+                uint8_t fm = lay->loc_fmt[l] >> 4, cc = lay->loc_fmt[l] & 15, df, dc;
+                int modo = re_destino(fm, cc, &df, &dc);
+                fo.a[fo.n].fmt = fm; fo.a[fo.n].comps = (uint8_t)(cc | modo << 4);
+                fo.a[fo.n].src = lay->loc_off[l]; fo.a[fo.n].off = (uint8_t)o; fo.n++;
+                lay->loc_off[l] = (uint16_t)o; lay->loc_fmt[l] = (uint8_t)(df << 4 | dc);
+                o += (comp_size(df) * (uint32_t)dc + 3u) & ~3u;
+            }
+            if (!fo.n || o > 252) { g_crudo_por[10]++; return 0; }
+            fo.stride = (uint8_t)o;
+            pb_dat[b] = re_busca(base + (size_t)lo * st, span, st, need[b], &fo);
+            if (!pb_dat[b]) { g_crudo_por[11]++; return 0; }
+            lay->stride[b] = (uint16_t)o; need[b] = o;
+        }
+    }
+#endif
     for (uint32_t b = 0; b < lay->nbind; b++) {
+#ifdef __ANDROID__
+        if (pb_dat[b]) { bdata[b] = pb_dat[b]; bbytes[b] = span * lay->stride[b]; continue; }
+#endif
         uint32_t stride = lay->stride[b], n = !stride ? 1 : lay->inst[b] ? ninst : rango ? span : nvb;
         if (stride && stride < need[b]) { g_crudo_por[6]++; return 0; }
         uint32_t rec = stride ? stride : need[b], bytes = n * rec;
@@ -2443,6 +2636,9 @@ static int prepara_crudo(const VProg *v, const V3kInfo *vi, const uint32_t strea
     return rango ? 2 : 1;
 }
 
+#ifdef __ANDROID__
+static int g_pb_mitad;   /* ANDROID p50: el draw en curso es de figuras del público y va a la mitad */
+#endif
 static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[16], uint32_t ptype, uint32_t icount,
                      uint32_t nvb, uint32_t ninst, uint32_t maxsrc) {
     {   /* MLB15_V3K_SALTA=lista de fgxp (hex): no dibujar esos programas (aislar fallos) */
@@ -2493,8 +2689,26 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
     uint32_t crudo_lo = 0;
     int crudo = crudo_permitido() && !rec_on() && !scene_dump() ?
                 prepara_crudo(v, vi, streams, nloc, nvb, ninst, maxsrc, &clay, cdata, cbytes, &crudo_lo) : 0;
+#ifdef __ANDROID__
+    int pb_ic = 0;   /* p53 */
+    if (g_ic_pend) { if (crudo == 2 && g_ic_hit) pb_ic = 1; else pb_ic_materializa(); }
+    if (crudo == 2 && !g_pb_rango)   /* con rango compacto ya es original - lo */
+#else
     if (crudo == 2)   /* rango seguido: índices = original - lo (g_idx tenía la posición en g_vsrc) */
+#endif
         for (uint32_t i = 0; i < icount; i++) g_idx[i] = g_vsrc[g_idx[i]] - crudo_lo;
+#ifdef __ANDROID__   /* p50: público reducido. Cada figura es una instancia del mismo cuadro: con el paso de los datos
+                      * por instancia al doble y la mitad de instancias se dibuja una figura de cada dos. */
+    if (g_pb_mitad && crudo && ninst > 1) {
+        int hay = 0;
+        for (int b = 0; b < clay.nbind && b < GPU_VLAY_MAXB; b++) if (clay.inst[b]) { hay = clay.stride[b] < 32768; if (!hay) break; }
+        if (hay) {
+            for (int b = 0; b < clay.nbind && b < GPU_VLAY_MAXB; b++) if (clay.inst[b]) clay.stride[b] *= 2;
+            ninst = (ninst + 1) / 2;
+            nv = nvb * ninst;
+        }
+    }
+#endif
     if (crudo) g_crudo_si++; else g_crudo_no++;
     if ((g_crudo_si + g_crudo_no) % 300000 == 0) {   /* cuántos dibujos van por el camino nuevo y por qué no los demás */
         printf("[crudo] %lu crudos, %lu por el camino viejo (permitido %d) motivos:", g_crudo_si, g_crudo_no, crudo_permitido());
@@ -2658,7 +2872,11 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
         }
     }
     double cr1 = dv3k_now(); g_dv3k_t[0] += cr1 - cr0;
+#ifdef __ANDROID__
+    uint32_t nt = pb_ic ? g_ic_ni : build_tris(ptype, icount, nvb, crudo ? 1 : ninst);   /* p53 */
+#else
     uint32_t nt = build_tris(ptype, icount, nvb, crudo ? 1 : ninst);   /* crudo: instancias de verdad (vkCmdDrawIndexed) */
+#endif
     GpuDraw d;
     memset(&d, 0, sizeof(d));
     draw_state(c, f, &d);
@@ -3000,6 +3218,9 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
     extern void gpu_ub_tarde(uint32_t guest, uint32_t bytes, uint32_t mb_off);
     uint32_t prev_off = gpu_last_fdata_off();
     double cr4 = dv3k_now(); g_dv3k_t[3] += cr4 - cr3;
+#ifdef __ANDROID__
+    if (crudo && pb_ic) gpu_ic_usar(-(int32_t)g_pb_rlo);   /* p53 */
+#endif
     if (crudo)
         gpu_draw_v3k_crudo(&d, v->v3k_mod, fmod_v3k, nloc, &clay, cdata, cbytes, ninst, nvb, g_tri, nt, vinfo, sizeof(vinfo),
                            finfo, sizeof(finfo), g_v3k_data[0], vb, g_v3k_data[1], fb, viewport, tp);
@@ -3027,18 +3248,20 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
 
 #ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (sin público, [android] publico=0) */
 static int pb_sin_publico(Ctx *c, FProg *f) {
-    static int on = -1, cada = 10;   /* ANDROID p43: on = 1 sin público, 2 cartón, 0 completo */
+    static int on = -1, cada = 10;   /* ANDROID p43: on = 1 sin público, 2 cartón, 0 completo; p50: 3 reducido */
+    g_pb_mitad = 0;
     static uint32_t atlas[8]; static int natlas;
     static struct { uint32_t gxp; int8_t es; } cache[512];
     if (on < 0) {
         extern int launcher_ini_int(const char *section, const char *key, int def);
         const char *e = getenv("PB_PUBLICO");
         int v = e && *e ? atoi(e) : launcher_ini_int("android", "publico", 0);   /* por defecto sin público */
-        on = v == 2 ? 2 : v == 0 ? 1 : 0;
+        on = v == 3 ? 3 : v == 2 ? 2 : v == 0 ? 1 : 0;
         const char *ec = getenv("PB_PUBLICO_CADA"); if (ec) cada = atoi(ec); if (cada < 1) cada = 1;
         if (on == 1) printf("[publico] sin público (android publico=0)\n");
         if (on == 2) printf("[publico] de cartón: el atlas se dibuja cada %d fotogramas\n", cada);
     }
+    if (on == 3) { static int dicho; if (!dicho++) puts("[publico] reducido: la mitad de las figuras, atlas como el carton"); }
     if (!on) return 0;
     uint32_t t = gpu_target_addr();
     for (int i = 0; i < natlas; i++) if (atlas[i] == t) {   /* escena del atlas del público */
@@ -3055,6 +3278,7 @@ static int pb_sin_publico(Ctx *c, FProg *f) {
         cache[h].es = gxp_find(f->gxp, "CrowdSpriteTextureSampler") ? 1 : 0;
     }
     if (!cache[h].es) return 0;
+    g_pb_mitad = on == 3;
     uint32_t p = gxp_find(f->gxp, "CrowdSpriteTextureSampler");
     const uint8_t *tw = p ? frag_tex_words(c, (int)p_res(p)) : NULL;
     if (tw) {
@@ -3118,12 +3342,17 @@ static void do_draw(Ctx *c, uint32_t vprog, const uint32_t streams[16], uint32_t
      * vértices: convertir 0..máx eran 100 vértices por índice. */
     uint32_t nvb = 0;
 #ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (índices en rango compacto) */
+    g_pb_rango = 0; g_ic_pend = 0; g_ic_hit = 0;   /* p53 */
     {
         uint32_t lo = 0xFFFFFFFFu, hi = 0;
-        if (u32) { for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; } }
+        int ich = crudo_permitido() && !rec_on() && !scene_dump() && gpu_ic_busca(ip, icount, u32, ptype, &lo, &hi, &g_ic_ni);
+        if (ich) {}   /* p53: mínimo/máximo guardados con la caché */
+        else if (u32) { for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; } }
         else { const uint16_t *h16 = (const uint16_t *)ip; for (uint32_t i = 0; i < icount; i++) { uint32_t x = h16[i]; if (x < lo) lo = x; if (x > hi) hi = x; } }
         if (icount && hi < MAX_INDEX_VALUE && hi - lo < MAX_DRAW_VERTS && hi - lo + 1 <= icount + icount / 2 + 64) {
             nvb = hi - lo + 1;
+            g_pb_rango = 1; g_pb_rlo = lo;
+            if (ich) { g_ic_pend = g_ic_hit = 1; g_ic_ip = ip; g_ic_u32 = u32; g_ic_n = icount; g_ic_nvb = nvb; goto indices_listos; }
             for (uint32_t i = 0; i < nvb; i++) g_vsrc[i] = lo + i;
             if (u32) { for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); g_idx[i] = x - lo; } }
             else { const uint16_t *h16 = (const uint16_t *)ip; for (uint32_t i = 0; i < icount; i++) g_idx[i] = (uint32_t)h16[i] - lo; }
@@ -3144,6 +3373,9 @@ static void do_draw(Ctx *c, uint32_t vprog, const uint32_t streams[16], uint32_t
 indices_listos:;
 #endif
     uint32_t maxsrc = 0;
+#ifdef __ANDROID__
+    if (g_pb_rango) maxsrc = g_pb_rlo + nvb - 1; else   /* p53 */
+#endif
     for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] > maxsrc) maxsrc = g_vsrc[i];
     if (nvb > MAX_DRAW_VERTS) { g_skipped++, g_skip_why[4]++; return; }
     if (nvb * ninst > MAX_DRAW_VERTS) ninst = MAX_DRAW_VERTS / nvb;
@@ -3199,6 +3431,9 @@ indices_listos:;
         }
         if (raw) return;   /* el camino genérico no sabe escribir U16x4 */
     }
+#ifdef __ANDROID__
+    pb_ic_materializa();   /* p53: draw_real y el genérico leen g_vsrc/g_idx */
+#endif
     if (!f->ufp[0] && prog_translate(v->gxp, &v->real, &v->mod, &v->ui) && prog_translate(f->gxp, &f->real, &f->mod, &f->ui)) {
         draw_real(c, v, f, streams, ptype, icount, nvb, ninst, maxsrc);
         return;

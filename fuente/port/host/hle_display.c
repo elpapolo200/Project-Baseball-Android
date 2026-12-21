@@ -147,6 +147,29 @@ static void write_bmp(const char *path, const uint8_t *bgra, int w, int h) {
 }
 
 unsigned port_display_frames(void) { return g_frames; }
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: logos al instante) */
+int pb_arranque_rapido_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int launcher_ini_int(const char *section, const char *key, int def);
+        const char *e = getenv("PB_ARRANQUE_RAPIDO");
+        /* con guion de pruebas (MLB15_PAD_GUION) el arranque es el original: los guiones esperan la pantalla de título */
+        on = e && *e ? atoi(e) != 0 : getenv("MLB15_PAD_GUION") ? 0 : launcher_ini_int("android", "arranque_rapido", 1) != 0;
+    }
+    return on;
+}
+static void pb_arranque_rapido(void) {
+    static int activo = -1;
+    if (activo < 0) { activo = pb_arranque_rapido_on(); if (activo) printf("[arranque] rápido: sin logos\n"); }
+    if (!activo) return;
+    uint32_t st = vita_read32(0x81E4FB38u);
+    if (st == 5 || g_frames > 3000) {   /* la máquina de los logos ya pasó por «terminados» */
+        printf("[arranque] logos saltados (fase %u) en el fotograma %u\n", st, g_frames);
+        activo = 0; return;
+    }
+    if (st <= 3) vita_write32(0x81E4FB38u, 4);   /* fase 4 = logos terminados: no se dibuja ninguno */
+}
+#endif
 
 static void maybe_dump(void) {
     /* Capturas solo para pruebas: sin ventana (cada 3 frames) o si se piden con
@@ -218,6 +241,9 @@ static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format
 
     g_base = base; g_pitch = pitch; g_w = w; g_h = h; g_format = format;
     g_frames++;
+#ifdef __ANDROID__
+    pb_arranque_rapido();   /* p51 */
+#endif
     {   /* FPS en el registro cada 5 s (para ver si el juego va lento) */
         static LARGE_INTEGER f0, t0;
         static unsigned n0;

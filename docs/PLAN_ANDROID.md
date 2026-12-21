@@ -164,7 +164,7 @@ Probado: pase final y salida a 720p apenas cambian la GPU (5 puntos). Queda: el 
 
 ### Ronda de consumo 2 (2026-11-09)
 
-- La intro se deja como el original (el usuario no quiere recortes). Medido: los 22 s antes del menú son
+- (2026-11-09; cambiado el 2026-12-05: ver «Arranque directo al menú principal») La intro se dejaba como el original. Medido: los 22 s antes del menú son
   los 4 logos (4 s + fundidos cada uno, tabla 0x81F1592C, byte +8 = saltar, sub_81030B96); no se toca.
 - Perfil del hilo de dibujo por biblioteca: port 47 %, memcpy 21 %, driver Adreno 15 %, juego 15 %.
 - Hecho: do_draw con índices en rango compacto sin tabla de sellos (parche 10; ~23 -> 24,7 FPS);
@@ -497,3 +497,193 @@ launcher de PC.
 - `-march=native` no aplica: para Android se compila para `armv8.2-a` (el 8 Gen 1 es ARMv9, pero
   armv8.2 cubre cualquier móvil de 64 bits razonable).
 - NEON escrito en C (fase 3 del plan de rendimiento) en ARM64 vuelve a ser NEON nativo.
+
+### Ronda 60 FPS (2026-12-05)
+
+- **Interruptor experimental `[android] fps=60`** (o `PB_FPS=60`): `pb_fps_objetivo()` en `compat_win.c` (Swappy a 16,7 ms),
+  limitador a 62 (`launcher_android.c`) y pantalla a 60 Hz (`ProjectBaseballActivity.fijarFrecuencia`). La línea
+  `[pantalla]` cuenta ahora en periodos del objetivo; `fuente/medir_tirones.py` entiende los dos formatos y guarda también
+  las líneas `[fps]` y `[gputiempo]`. Sin opción en la pantalla de opciones (30 sigue por defecto).
+- **Medido a 60** (partido con guion): x1,5 40-53 FPS (36,7 % de tirones), x1 38-41 (35,7 %), AP ~67 °C. El hilo de dibujo
+  NO es el cuello (~6 ms por fotograma, ningún hilo pasa del 61 % en `top -H`). La GPU va al 81 % con el límite térmico
+  del teléfono en `thermal_pwrlevel` 10-11 = **285 MHz de 818** (sigue así con el juego cerrado; el teléfono estaba
+  cargando por USB).
+- 16 escenas en vuelo (`MLB15_ESCENAS_VUELO=16`): desaparecen las esperas de «contexto» pero salen las de «todas» y los
+  FPS no cambian (~44): **no es falta de escenas en vuelo**, es trabajo de GPU. `MLB15_ESCENAS_HISTO=1`: ~9 escenas
+  por fotograma (el contador `[fps] escenas` no es por segundo).
+- **Parche 47** (`PB_GPU_TIEMPOS=1`): timestamps de Vulkan por escena; cada 5 s `[gputiempo]` con ms de GPU por segundo y
+  tipo de superficie. Resultado: la escena principal **720x408 (2 por fotograma) ~80 % de la GPU** (330-490 ms/s,
+  3,9-5,6 ms por escena según lo caliente que esté), sombras 2048x1024 25-58, pantalla 960x544 10-39, el resto <20.
+- **Parche 48** (`PB_V3K_UBO=1`): datos de los shaders v3k en UBO en vez de SSBO. Imagen correcta, **sin ganancia**:
+  apagado por defecto. `MLB15_V3K_REG_CERO=0` (sin poner a cero los bancos de registros): **sin ganancia**.
+- Pendiente: medir con timestamps la escena principal a x1 frente a x1,5 (la prueba a x1 por FPS no vale: el teléfono
+  estaba más caliente) y en frío / sin cargar para ver la GPU sin el límite térmico. Si el coste es de geometría (~1 150
+  dibujos y ~377 000 índices por escena), las vías son menos dibujos (público, estadio cacheado/agrupado) y menos pases.
+- **x1 frente a x1,5 con timestamps** (seguidos, mismo calor): escena principal ~3,7-5,3 ms a x1 y ~5,4-6,6 a x1,5 (los
+  píxeles son ~25 % de su coste; el resto, geometría/dibujos). La GPU hace siempre ~600 ms/s de escenas: **saturada a
+  285 MHz**. 60 fijos no caben con el teléfono caliente sin quitar ~40 % del trabajo.
+- **40 FPS a 120 Hz (HECHO)**: `[android] fps=40` → Swappy a 25 ms (`1e9 / pb_fps_objetivo()`), limitador a 42 y pantalla a
+  120 Hz (3 refrescos por fotograma: ritmo uniforme). Medido (`pruebas/tirones_fps40.txt`, partido con guion, AP 63 °C,
+  teléfono caliente): **39,5-40 FPS, 2,3 % de tirones** (60 fijos: 36 %), pantalla confirmada a 120 Hz
+  (`dumpsys display`: modo 8, frameRateOverride 120). Selector **«Fotogramas por segundo: 30 / 40 (120 Hz)»** en la
+  pantalla de opciones (ES/EN), 30 por defecto; 60 solo a mano en el ini. Sin probar: multijugador con uno a 30 y otro
+  a 40, y una partida larga a 40 (temperatura).
+- **Recortar geometría: qué pesa en la escena principal** (A/B con `MLB15_V3K_SALTA`, timestamps, teléfono caliente):
+  base ~11,5 ms por fotograma; sin el estadio (fgxp 8395EDD0, 83A22050, 839611D0: ~640 dibujos, 133 000 índices)
+  ~6,8 ms y casi 60 FPS (3,2 % de tirones); sin los 113 dibujos diminutos (83955048) **nada**; sin diminutos + público
+  (83A1DD08) ~9,3 ms. No es coste por dibujo: es el trabajo del estadio (vértices + píxeles) y del público.
+- **Shaders v3k optimizados con `spirv-opt -O`** (NDK `shader-tools`): quita casi todo el tráfico de los arrays de
+  registros privados (pa/sa/r/outs: 197 OpAccessChain → 26) pero **no baja nada**: con solo los 5 shaders de
+  estadio/público sustituidos, la escena principal da 5,4 ms por escena (base 5,0-5,4). Con los 261 sustituidos el juego
+  cae a ~8 FPS (sin investigar). El compilador del Adreno ya hace esa promoción: **el código de los shaders no es el
+  cuello**. Queda el **parche 49** (`PB_SPV_CARGA=carpeta`: carga `<gxp>.spv` sustituto) como herramienta de prueba,
+  apagado si no se pone la variable. Las fuentes de SPIRV-Tools vienen en el NDK
+  (`sources/third_party/shaderc/third_party/spirv-tools`) por si algún día hiciera falta optimizar en el teléfono.
+- Conclusión: para pasar de 40 hacia 60 con el teléfono caliente (GPU a 285 MHz) hay que quitar trabajo visible
+  (público, estadio simplificado) o probar en frío/sin cargar, donde la GPU tiene casi 3 veces más reloj.
+- **Público «reducido» (parche 50, `[android] publico=3` / `PB_PUBLICO=3`, solo a mano en el ini; quitado del menú por no ganar nada, el menú lo muestra como «Cartón»)**:
+  como el cartón y además una figura de cada dos. Las figuras de las gradas son instancias de un mismo cuadro (6 índices,
+  20-354 instancias por tanda, camino crudo): se dobla el paso de los datos por instancia y se dibuja la mitad. Imagen
+  verificada (`pruebas/publico_reducido_inst.png`: grada a medio llenar, sin fallos). **Medido: no gana nada.** A 60 FPS
+  (GPU saturada) reducido / cartón / sin público dan lo mismo: 5 737 / 5 509 / 5 348 fotos, 34 / 36 / 34 % de tirones,
+  escena principal ~4,8 ms en los tres. El público cuesta casi nada en la GPU: los ~2 ms del A/B anterior
+  (diminutos + público) eran ruido de temperatura.
+- **Ojo al medir a 40 FPS**: la GPU no va saturada y el teléfono le baja el reloj hasta llenar el tiempo, así que los
+  ms/s de `[gputiempo]` salen iguales aunque haya menos trabajo (reducido/cartón/sin a 40: ~500 ms/s los tres). Las
+  comparaciones de coste se hacen a 60.
+
+### Arranque directo al menú principal (2026-12-05)
+
+- Ahora el usuario SÍ quiere saltar la intro (antes se dejó como el original). **Parche 51**, `[android]
+  arranque_rapido=1` por defecto (o `PB_ARRANQUE_RAPIDO`), interruptor «Ir directo al menú principal (saltar
+  logos)» en la pantalla de opciones.
+- Logos: máquina de estados `sub_8103010C`. Fase en `0x81E4FB38` (0 espera, 1 fundido de entrada, 2 logo quieto,
+  3 fundido de salida, 4 terminados, 5 fin), logo en `0x81E4FB3C`, inicio de los fundidos en `0x81E4FB70` (duración
+  1 s en `FB6C`), inicio del logo quieto en `0x81E4FB58` (duración por logo en la tabla `0x81F1592C`, 12 bytes por
+  entrada), cuenta atrás en `0x81E4FB4C`; tiempo en µs de `sceKernelGetProcessTimeWide` (`sub_81838986`). En cada
+  fotograma (hle_display.c), mientras la fase sea 0-3, los dos inicios se ponen 30 s atrás y la cuenta a 0: cada
+  fase dura un fotograma. Se deja de tocar al llegar a la fase 4. El cargador (`sub_81030B96`) esperaba a la fase 4
+  (hasta 21,6 s): ahora sigue en cuanto termina de cargar.
+- Título: guion interno `@MUSIC.SKX+3:start` (solo si no hay `MLB15_PAD_GUION`; `PB_ARRANQUE_GUION` lo cambia),
+  sin tocar el diálogo de partidas guardadas.
+- Medido (`fuente\medir_arranque_rapido.py`, capturas cada 1,5 s): **menú principal a los 22,7 s (antes 39 s)**;
+  logos terminados en el fotograma 351 (antes 829). Lo que queda es la carga de verdad (pantalla de carga con un
+  jugador y el título ~3 s antes de que acepte START).
+- **Corrección (mismo día): sin logos del todo.** El usuario seguía viendo los logos: con la traza se vio que el logo
+  quieto ya duraba un fotograma, pero **los fundidos van por fotogramas** (~42 cada uno, 1,4 s), no por tiempo, así
+  que cada logo seguía ~3 s. Ahora, mientras la fase sea 0-3, se pone directamente a 4 («terminados»): no se dibuja
+  ninguno y la máquina pasa a 5 en el fotograma 6. Medido: **menú principal a los 15 s** (con fundidos acortados
+  22,7 s; original 39 s). Queda: pantalla negra al abrir (~6 s de carga), textos legales, aviso de guardado
+  automático y el título ~3 s. Con `arranque_rapido=0` el arranque es el original (comprobado:
+  `pruebas/comparar_arranque.png`).
+- **Versión final (mismo día): sin pantalla de título ni pulsar START/X.** El usuario quería entrar al menú sin
+  pulsar nada. Dos cosas más:
+  - La pantalla negra de ~5 s era `sub_81001B7A`: pide al objeto el tiempo transcurrido (`vtbl[0x60]`) y duerme
+    `5 000 000 − t + 1000` µs (tiempo mínimo del aviso, que con los logos ya se cumplía). En
+    `vita_hle_sceKernelDelayThread` (hle_mlb15.c) se salta esa pausa una vez: hilo «main», 1-5,001 s, primeros 30 s.
+  - El juego ya trae la acción **«SkipTitleOnWarmBoot»** (tabla de acciones del título en `0x81D04470`, tríos
+    nombre/manejador/0) → `sub_810393AE`, que lanza «TitleScreen_ToMain» por el gestor de UI (`*0x81E52680`). En
+    frío no actúa porque el byte `obj+0xA5` vale 1. Como se llama por la tabla (indirecta), hooks.c lo engancha con
+    `vita_dispatch_override(0x810393AE)` y pone ese byte a 0 antes de llamar al original.
+  - Se quitó el guion interno `@MUSIC.SKX+3:start` de input.c (ya no hace falta). Con `MLB15_PAD_GUION` el arranque
+    es el original (los guiones de prueba esperan el título).
+  - Medido (`directo2`): **menú principal a los 7,5 s (original 39 s)**. Queda: logo de carga ~1,5 s, textos legales
+    y la pantalla de carga con Posey ~3 s mientras carga de verdad (64 MB). Regresión `guion_ok`: llega a
+    BATTER_UP, tirones 3,22 % a 40 FPS. Sin probar: multijugador (`--multi`) con arranque rápido.
+- **Sin opción en pantalla (mismo día).** El usuario lo ve bien y quiere el menú de opciones menos cargado: se quitó
+  el interruptor «Ir directo al menú principal» de `OpcionesActivity`. Al guardar se escribe siempre
+  `arranque_rapido=1` (si alguien lo había apagado, vuelve a estar activo). Para pruebas sigue
+  `PB_ARRANQUE_RAPIDO=0` en `entorno.txt` (o la clave del ini a mano). Verificado en captura
+  (`pruebas/opciones_sin_rapido2.png`).
+
+### Fotos del juego en la galería (2026-12-05)
+
+- El usuario veía «un montón de PNG del juego» en la galería. Eran ~280 PNG de `ProjectBaseball/PCSA00511`: las
+  páginas del manual de la Vita (`sce_sys/manual`, `manual/02`, `manual/03`), los iconos de partidas guardadas
+  (`PSP2/SAVEICON`, `PREVICON`) y `livearea`. Más 4 capturas de pruebas mías en la raíz (`/sdcard/op*.png`,
+  `ubo*.png`, de hacer `screencap` en el teléfono: borradas; las herramientas usan `exec-out screencap`, que no
+  deja nada en el teléfono).
+- Arreglo: `Ini.sinGaleria()` (en el constructor de `Ini`, que se usa al abrir cualquier pantalla) crea
+  `/sdcard/ProjectBaseball/.nomedia`. Para quitar lo que ya estaba indexado se reescaneó la carpeta
+  (`MEDIA_SCANNER_SCAN_FILE`): MediaStore pasó de 287 entradas del juego a 0; el resto de fotos del usuario intactas.
+
+### Detección automática del juego instalado en Vita3K (2026-12-05)
+
+- Pedido: que al instalar la APK encuentre sola el juego y el eboot si el teléfono ya tiene Vita3K.
+- Cómo lo guarda Vita3K (comprobado con el de PC, `%APPDATA%\Vita3K\Vita3K`): `ux0/app/PCSA00511` con los `.arc`
+  **ya en claro** (`PSAR`), que sirven tal cual, y su `eboot.bin` **cifrado** (NPDRM, segmentos con cifrado=1). El
+  eboot descifrado solo existe si en Vita3K se usa «Decrypt All SELF» (menú contextual del juego):
+  `<carpeta de Vita3K>/cache/decrypted_selfs/PCSA00511/eboot.bin`. No se descifra NPDRM en la app (harían falta
+  las claves de Sony).
+- Nuevo `Vita3K.java`: busca en la memoria interna y en las SD carpetas conocidas (`Android/data/org.vita3k.emulator/
+  files/vita`, `Vita3K`, `vita3k`...) y, además, cualquier carpeta con `ux0/app/PCSA00511` o `cache/decrypted_selfs`
+  hasta 4 niveles (como mucho 4000 carpetas, sin entrar en DCIM, Pictures, WhatsApp...). `OpcionesActivity.comprobar()`
+  la usa cuando falta algo: apunta `[juego] carpeta` a la carpeta de Vita3K (sin copiar 4 GB; el launcher ya admitía
+  carpeta externa) y convierte su eboot descifrado a `ProjectBaseball/eboot.elf`. Si solo está el cifrado:
+  «en Vita3K mantén pulsado MLB 15 → «Decrypt All SELF» y vuelve aquí» (se vuelve a buscar en cada `onResume`).
+  Si Vita3K está instalado (`<queries>` en el manifiesto) pero no se ve el juego: aviso de que Android 11+ no deja
+  leer `Android/data` y de que se cambie la carpeta del emulador a la memoria interna.
+- Probado en el S22 simulando Vita3K (juego movido a `/sdcard/Vita3K/ux0/app`, sin `eboot.elf`): A) solo el eboot
+  cifrado → «✓ Carpeta del juego (de Vita3K) ✗ falta el eboot: … Decrypt All SELF»; B) con
+  `cache/decrypted_selfs/PCSA00511/eboot.bin` → todo en verde, `eboot.elf` idéntico, y el juego arrancó directo al
+  menú leyendo de la carpeta de Vita3K (`juego: /storage/emulated/0/Vita3K/ux0/app/PCSA00511`). Todo restaurado.
+- Sin probar: Vita3K real en Android (no está instalado en el S22): confirmar el nombre del paquete, si su carpeta por
+  defecto está en `Android/data` (entonces no se puede leer) y que «Decrypt All SELF» existe en la versión Android.
+
+### Compatibilidad con otros móviles: informe de cierres (2026-12-05)
+
+- El usuario probó la APK en un **Redmi Note 14** y «no abre», sin más datos (no tenemos el teléfono ni su logcat).
+  Revisado lo que podría bloquearla: `minSdk 29` (Android 10+), solo `arm64-v8a`, Vulkan 1.1 con funciones
+  opcionales (depthClamp/anisotropía solo si están), `uses-feature vulkan.version 0x400003` (= 1.0.3, no bloquea),
+  `-march=armv8.2-a` al preparar (vale para Helio G99 / Dimensity 7025). Nada concluyente: la causa depende de lo
+  que pase en ese teléfono (Mali / PowerVR, memoria, HyperOS).
+- Añadido para poder diagnosticarlo en cualquier móvil:
+  - `App.java` (Application, en el manifiesto) instala `Fallos.instalar()`: los fallos de Java se guardan en la
+    carpeta privada (`ultimo_error.txt`) y en `ProjectBaseball/datos/error_app.txt`.
+  - Al abrir, `OpcionesActivity` llama a `Fallos.avisar()`: lee el último cierre anormal de Android
+    (`getHistoricalProcessExitReasons`, Android 11+: fallo nativo, Java, ANR, falta de memoria, señal…; ignora
+    salidas normales y «forzar detención») y lo enseña una vez con teléfono, Android, chip (`Build.SOC_MODEL`), ABI y
+    las últimas líneas de `datos/arranque.txt` si son de esa sesión, con botón **Enviar** (compartir texto).
+  - `comprobar()` va envuelto en try/catch: un error comprobando archivos en otro móvil ya no cierra la app.
+- Probado en el S22: fallo nativo forzado (`run-as … kill -SEGV`) en la pantalla de opciones y en pleno juego → al
+  volver a abrir sale el informe (con las líneas de arranque de esa sesión); abriéndola normal, sin aviso.
+- Pendiente: que el usuario instale esta APK en el Redmi Note 14 y mande el informe (o una captura) para arreglar la
+  causa real.
+
+### Evaluación de consumo: qué se puede bajar sin cambiar el juego (2026-12-05)
+
+- Pedido: que consuma menos y se juegue igual. Medido en partido (guion, 60 s, `medir_android.py`), ajustes del
+  usuario (x1,5, FXAA, sombras, cartón, 30 FPS): **CPU 1,72-1,81 núcleos, A710 a ~2 000 MHz, GPU 72 % a ~230-250
+  MHz, 30,0 FPS sin tirones**. Por hilo (`/proc`, 30 s): Display Engine 53 %, hilo de Vulkan (Thread-4) 48 %,
+  principal del juego 25 %, 3× Kinematics ~9 %, 2× KineCore ~6 %; tiempo de núcleo (kernel) solo el 14 % del total:
+  casi todo es trabajo real, no esperas activas.
+- Probado (mismas condiciones, trabajo GPU ≈ ocupación × MHz):
+  - x1 en vez de x1,5: GPU −12 %, CPU igual, CPU máx. 64,6 °C (frente a ~69-72). Imagen algo más blanda.
+  - Sin FXAA: GPU −7 %.
+  - Trabajadores del juego en los A510 (`PB_AFIN_RESTO=F`, y además críticos sin X2 `PB_AFIN_CRITICOS=70`): los A710
+    bajan ~200 MHz pero los A510 suben a ~1,6 GHz y la CPU total pasa a 2,8 núcleos, temperatura igual: **no compensa**.
+  - Todos los dibujos por el camino viejo de vértices (`MLB15_VERTICES_CPU=1`): solo +0,11 núcleos. El 17 % que aún va
+    por ahí (formato que el Adreno no lee como vértice 65 %, desalineado 35 %) costaría ~0,02-0,04 núcleos: **no compensa**.
+- Perfil (`PB_PERFIL`): Display Engine = `draw_v3k` (traducción de dibujos); hilo Vulkan = `gpu_draw_v3k_crudo_impl` +
+  memcpy de vértices + driver Adreno (descriptores). Es el trabajo de traducir ~1 150 dibujos por fotograma: recortarlo
+  de verdad pide reestructurar (subir menos datos por dibujo, menos llamadas a Vulkan), horas de trabajo y poco seguro.
+- Conclusión: a 30 FPS lo que más baja el consumo sin tocar la jugabilidad es la imagen (x1 y sin FXAA: GPU ~−18 %
+  juntos, sin medir combinado: el teléfono se desconectó). 40 FPS cuesta ~+33 %.
+- Pendiente: medir x1 + sin FXAA juntos y decidir con el usuario un «modo ahorro»; si quiere más, la vía de código es
+  reducir copias/descriptores del hilo Vulkan.
+- **Medido junto (reconectado):** x1 + sin FXAA (`c_ahorro`) frente a los ajustes del usuario (`c_base3`), uno tras
+  otro: GPU 65 % a 220 MHz frente a 74 % a 242 MHz (**trabajo de GPU −20 %**), A710 1 888 frente a 2 144 MHz (−12 %),
+  CPU total igual (1,83 núcleos), 30,0 FPS sin tirones en los dos; temperatura igual (teléfono ya caliente tras
+  muchas pruebas). `entorno.txt` del teléfono borrado (había quedado el guion de la prueba cortada).
+
+### Calor a 40 FPS (2026-12-06)
+
+- El usuario: a 40 FPS el teléfono se pone muy caliente ya al iniciar. Medido en partido, 60 s cada uno, seguidos y con
+  el teléfono cargando: 30 FPS (`c_base3`) CPU 1,82 núcleos, GPU 74 % a 242 MHz, CPU máx. 68,7 °C. 40 FPS (`c40_base`)
+  CPU 2,02 núcleos, GPU 75 % a 301 MHz (+26 % de trabajo), X2 a 1 916 MHz (frente a 1 612), **CPU máx. 76,9 °C**. 40 con
+  x1 y sin FXAA (`c40_ahorro`): GPU 65 % a 263 MHz (como a 30), CPU igual, CPU máx. 74,2 °C.
+- El calor de 40 viene sobre todo de la CPU. Bajar la calidad solo compensa la GPU. Idea pendiente: volver solo a
+  30 FPS cuando Android avise de calor (`PowerManager.getCurrentThermalStatus`).
+- **Decisión del usuario: 40 FPS quitado** (2026-12-06). Fuera el selector del menú; `guardar()` escribe siempre
+  `[android] fps=30` (también al pulsar Jugar, así que un ini con 40 vuelve a 30). Verificado en el S22: ini `fps=30`,
+  pantalla a 30 Hz. El código nativo de 40/60 se queda (`PB_FPS` en `entorno.txt`) solo para pruebas.

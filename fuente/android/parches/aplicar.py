@@ -1693,4 +1693,1064 @@ b46 = '#ifdef __ANDROID__\n#define MB_SIZE   (6u << 20)   /* p46: 3 MB se llenab
 if 'p46' not in s46:
     if a46 in s46: open(f46, 'w', encoding='utf-8').write(s46.replace(a46, b46, 1)); cambios += 1
     else: print('AVISO: parche 46 no aplicado')
+# 47. Tiempo de GPU por escena (pruebas, 2026-12-05): PB_GPU_TIEMPOS=1 pone timestamps de Vulkan al
+#     principio y al final del cmd buffer de cada escena y cada 5 s escribe «[gputiempo]» con los ms de GPU
+#     por segundo de cada tipo de superficie (tamaño/formato/res|mem). Para saber qué escena se come la GPU
+#     a 60 FPS (la resolución no influía: no es el relleno de píxeles). Apagado no cuesta nada.
+f47 = os.path.join(raiz, 'host', 'gpu_vk.c')
+s47 = open(f47, encoding='utf-8').read()
+if 'pb_ts_inicio' not in s47:
+    ok47 = True
+    d47 = r'''#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p47 (PB_GPU_TIEMPOS=1: tiempo de GPU por escena) */
+static int pb_ts_on = -1;
+static VkQueryPool pb_ts_pool;
+static double pb_ts_ns;   /* ns por tic */
+static PFN_vkCmdWriteTimestamp pb_ts_wr;
+static PFN_vkCmdResetQueryPool pb_ts_rst;
+static PFN_vkGetQueryPoolResults pb_ts_get;
+static uint8_t pb_ts_ok[NCTX];
+static uint16_t pb_ts_w[NCTX], pb_ts_h[NCTX]; static uint8_t pb_ts_tf[NCTX], pb_ts_res[NCTX];
+static struct { uint16_t w, h; uint8_t tf, res; unsigned n; double ms; } pb_ts_tab[48];
+static double pb_ts_t0;
+static int pb_ts_activo(void) {
+    if (pb_ts_on >= 0) return pb_ts_on;
+    pb_ts_on = getenv("PB_GPU_TIEMPOS") ? 1 : 0;
+    if (!pb_ts_on) return 0;
+    PFN_vkCreateQueryPool cqp = (PFN_vkCreateQueryPool)vkGetDeviceProcAddr(g_dev, "vkCreateQueryPool");
+    pb_ts_wr = (PFN_vkCmdWriteTimestamp)vkGetDeviceProcAddr(g_dev, "vkCmdWriteTimestamp");
+    pb_ts_rst = (PFN_vkCmdResetQueryPool)vkGetDeviceProcAddr(g_dev, "vkCmdResetQueryPool");
+    pb_ts_get = (PFN_vkGetQueryPoolResults)vkGetDeviceProcAddr(g_dev, "vkGetQueryPoolResults");
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys, &pp);
+    pb_ts_ns = pp.limits.timestampPeriod;
+    VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2 * NCTX;
+    if (!cqp || !pb_ts_wr || !pb_ts_rst || !pb_ts_get || cqp(g_dev, &qi, NULL, &pb_ts_pool) != VK_SUCCESS) pb_ts_on = 0;
+    printf("[gputiempo] %s (%.2f ns por tic)\n", pb_ts_on ? "activado" : "no disponible", pb_ts_ns);
+    return pb_ts_on;
+}
+static void pb_ts_inicio(void) {
+    if (!pb_ts_activo()) return;
+    pb_ts_rst(g_cmd, pb_ts_pool, 2u * (uint32_t)g_ctx_i, 2);
+    pb_ts_wr(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pb_ts_pool, 2u * (uint32_t)g_ctx_i);
+}
+static void pb_ts_fin(Target *t) {
+    if (!pb_ts_activo()) return;
+    pb_ts_wr(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pb_ts_pool, 2u * (uint32_t)g_ctx_i + 1);
+    pb_ts_ok[g_ctx_i] = 1; pb_ts_w[g_ctx_i] = (uint16_t)t->w; pb_ts_h[g_ctx_i] = (uint16_t)t->h;
+    pb_ts_tf[g_ctx_i] = (uint8_t)t->tf; pb_ts_res[g_ctx_i] = (uint8_t)(t->resident ? 1 : PB_FB_SOLO_GPU(t) ? 2 : 0);
+}
+static void pb_ts_lee(int k) {
+    if (pb_ts_on <= 0 || !pb_ts_ok[k]) return;
+    pb_ts_ok[k] = 0;
+    uint64_t v[2];
+    if (pb_ts_get(g_dev, pb_ts_pool, 2u * (uint32_t)k, 2, sizeof(v), v, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || v[1] < v[0]) return;
+    double ms = (double)(v[1] - v[0]) * pb_ts_ns / 1e6;
+    int i;
+    for (i = 0; i < 48 && pb_ts_tab[i].n; i++)
+        if (pb_ts_tab[i].w == pb_ts_w[k] && pb_ts_tab[i].h == pb_ts_h[k] && pb_ts_tab[i].tf == pb_ts_tf[k] && pb_ts_tab[i].res == pb_ts_res[k]) break;
+    if (i < 48) {
+        if (!pb_ts_tab[i].n) { pb_ts_tab[i].w = pb_ts_w[k]; pb_ts_tab[i].h = pb_ts_h[k]; pb_ts_tab[i].tf = pb_ts_tf[k]; pb_ts_tab[i].res = pb_ts_res[k]; }
+        pb_ts_tab[i].n++; pb_ts_tab[i].ms += ms;
+    }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (pb_ts_t0 == 0) pb_ts_t0 = t;
+    if (t - pb_ts_t0 >= 5.0) {
+        double dt = t - pb_ts_t0, tot = 0;
+        for (i = 0; i < 48 && pb_ts_tab[i].n; i++) tot += pb_ts_tab[i].ms;
+        printf("[gputiempo] GPU en escenas %.0f ms/s:", tot / dt);
+        for (int pase = 0; pase < 48; pase++) {   /* de mayor a menor */
+            int m = -1;
+            for (i = 0; i < 48 && pb_ts_tab[i].n; i++) if (pb_ts_tab[i].ms >= 0 && (m < 0 || pb_ts_tab[i].ms > pb_ts_tab[m].ms)) m = i;
+            if (m < 0) break;
+            printf(" %ux%u/tf%u/%s %.0f/s %.1f ms/s;", pb_ts_tab[m].w, pb_ts_tab[m].h, pb_ts_tab[m].tf,
+                   pb_ts_tab[m].res == 1 ? "res" : pb_ts_tab[m].res == 2 ? "gpu" : "mem", pb_ts_tab[m].n / dt, pb_ts_tab[m].ms / dt);
+            pb_ts_tab[m].ms = -1;
+        }
+        printf("\n");
+        memset(pb_ts_tab, 0, sizeof(pb_ts_tab)); pb_ts_t0 = t;
+    }
+}
+#else
+#define pb_ts_inicio() ((void)0)
+#define pb_ts_fin(t) ((void)0)
+#define pb_ts_lee(k) ((void)0)
+#endif
+'''
+    a1 = 'void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int load_ds, uint32_t gxm_format,\n'
+    a2 = '    vkBeginCommandBuffer(g_cmd, &bi);\n    if (keep) {   /* conserva lo que dibujó la GPU */\n'
+    a3 = '        t->stamp = ++scene_stamp;\n    }\n    vkEndCommandBuffer(g_cmd);\n'
+    a4 = '    c->busy = 0;\n    Target *t = c->tgt;\n    c->tgt = NULL;\n'
+    for a in (a1, a2, a3, a4):
+        if s47.count(a) != 1: print('AVISO: parche 47 no aplicado:', a[:50]); ok47 = False
+    if ok47:
+        s47 = s47.replace(a1, d47 + a1, 1)
+        s47 = s47.replace(a2, '    vkBeginCommandBuffer(g_cmd, &bi);\n    pb_ts_inicio();   /* ANDROID p47 */\n    if (keep) {   /* conserva lo que dibujó la GPU */\n', 1)
+        s47 = s47.replace(a3, '        t->stamp = ++scene_stamp;\n    }\n    pb_ts_fin(t);   /* ANDROID p47 */\n    vkEndCommandBuffer(g_cmd);\n', 1)
+        s47 = s47.replace(a4, '    c->busy = 0;\n    pb_ts_lee((int)(c - g_ctx));   /* ANDROID p47 */\n    Target *t = c->tgt;\n    c->tgt = NULL;\n', 1)
+        open(f47, 'w', encoding='utf-8').write(s47); cambios += 1
+# 48. Datos de los shaders v3k en UBO en vez de SSBO (2026-12-05). Los uniformes de cada dibujo (vertexData /
+#     fragmentData, bindings 2 y 3 del conjunto 0) se declaraban como búfer de almacenamiento y cada invocación
+#     los copia al banco `sa`. En el Adreno un UBO va a la memoria de constantes del chip y un SSBO por la caché
+#     de texturas: medido con el parche 47, la escena principal (720x408) se lleva ~80 % de la GPU y su coste
+#     no depende de la resolución. Mismos datos y mismo diseño (arrays de vec4 con paso 16 valen en std140);
+#     rango máximo 64 KB (DYN_SB_RANGE ya lo era). PB_V3K_UBO=1 lo activa.
+#     Medido en el S22: imagen correcta pero la escena principal igual (~5 ms): APAGADO por defecto.
+f48 = os.path.join(raiz, 'host', 'gpu_vk.c')
+s48 = open(f48, encoding='utf-8').read()
+if 'pb_v3k_ubo' not in s48:
+    ok48 = True
+    d48 = ('#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p48 (datos v3k en UBO; PB_V3K_UBO=0 = SSBO como antes) */\n'
+           'int pb_v3k_ubo(void) { static int u = -1; if (u < 0) { const char *e = getenv("PB_V3K_UBO"); u = e && *e ? *e != \'0\' : 0; } return u; }   /* p48: sin ganancia medida (2026-12-05): apagado por defecto */\n'
+           '#define PB_SB_DYN (pb_v3k_ubo() ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)\n'
+           '#else\n#define PB_SB_DYN VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC\n#endif\n')
+    a1 = '/* Escenas en vuelo (MLB15_ESCENAS_VUELO'
+    if s48.count(a1) != 1: ok48 = False; print('AVISO: parche 48 no aplicado (ancla)')
+    n_sb = s48.count('VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC')
+    if n_sb != 5: ok48 = False; print('AVISO: parche 48 no aplicado: %d usos de STORAGE_BUFFER_DYNAMIC (se esperaban 5)' % n_sb)
+    a2 = '    g_mb_cero = cero_d & 8; bi[3] = mb_put(fdata, fbytes_data);\n'
+    b2 = a2 + ('#ifdef __ANDROID__   /* p48: un UBO no puede pasar de 64 KB */\n'
+               '    if (pb_v3k_ubo()) { if (bi[2].range > 65536) bi[2].range = 65536; if (bi[3].range > 65536) bi[3].range = 65536; }\n'
+               '#endif\n')
+    if s48.count(a2) != 1: ok48 = False; print('AVISO: parche 48 no aplicado (mb_put)')
+    a3 = '    printf("[gpu] tarjeta: %s\\n", props.deviceName);\n'
+    b3 = a3 + ('#ifdef __ANDROID__   /* p48 */\n'
+               '    printf("[gpu] datos de los shaders v3k en %s (UBO máx %u B, UBO dinámicos por conjunto %u)\\n", pb_v3k_ubo() ? "UBO" : "SSBO",\n'
+               '           props.limits.maxUniformBufferRange, props.limits.maxDescriptorSetUniformBuffersDynamic);\n'
+               '#endif\n')
+    if s48.count(a3) != 1: ok48 = False; print('AVISO: parche 48 no aplicado (tarjeta)')
+    if ok48:
+        s48 = s48.replace('VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC', 'PB_SB_DYN')
+        s48 = s48.replace('#define PB_SB_DYN PB_SB_DYN', '#define PB_SB_DYN VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC')
+        s48 = s48.replace(a1, d48 + a1, 1)
+        # (la definición recién insertada usa los dos tipos: devolver el de SSBO a su sitio)
+        s48 = s48.replace('VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : PB_SB_DYN)', 'VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)')
+        s48 = s48.replace(a2, b2, 1).replace(a3, b3, 1)
+        open(f48, 'w', encoding='utf-8').write(s48); cambios += 1
+cab48 = ('#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p48 (datos en UBO) */\n'
+         'extern "C" int pb_v3k_ubo(void);\n'
+         '#define PB_SC_DATOS (pb_v3k_ubo() ? spv::StorageClassUniform : spv::StorageClassStorageBuffer)\n'
+         '#else\n#define PB_SC_DATOS spv::StorageClassStorageBuffer\n#endif\n')
+for nom48, anc48, usos48 in (('spirv_recompiler.cpp', '#include <shader/usse_translator_types.h>\n', 3),
+                             ('usse_utilities.cpp', '#include <bitset>\n', 2)):
+    p = os.path.join(raiz, 'v3k', 'src', 'shader', nom48)
+    s = open(p, encoding='utf-8').read()
+    if 'PB_SC_DATOS' in s: continue
+    if s.count(anc48) != 1 or s.count('spv::StorageClassStorageBuffer') != usos48:
+        print('AVISO: parche 48 no aplicado (%s: %d usos)' % (nom48, s.count('spv::StorageClassStorageBuffer'))); continue
+    s = s.replace('spv::StorageClassStorageBuffer', 'PB_SC_DATOS').replace(anc48, anc48 + cab48, 1)
+    s = s.replace('#define PB_SC_DATOS (pb_v3k_ubo() ? spv::StorageClassUniform : PB_SC_DATOS)', '#define PB_SC_DATOS (pb_v3k_ubo() ? spv::StorageClassUniform : spv::StorageClassStorageBuffer)')
+    s = s.replace('#define PB_SC_DATOS PB_SC_DATOS', '#define PB_SC_DATOS spv::StorageClassStorageBuffer')
+    if nom48 == 'spirv_recompiler.cpp':   # NonWritable es de búferes de almacenamiento
+        a = '        b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);\n'
+        if s.count(a) == 1: s = s.replace(a, '        if (!pb_v3k_ubo()) b.addDecoration(spv_params.buffer_container, spv::DecorationNonWritable);\n', 1)
+        else: print('AVISO: parche 48: NonWritable no encontrado')
+    open(p, 'w', encoding='utf-8').write(s); cambios += 1
+# 49. PB_SPV_CARGA=carpeta (2026-12-05, prueba): si existe carpeta/<gxp>.spv se usa ese SPIR-V en vez del que
+#     sale del traductor v3k. Sirve para medir shaders optimizados fuera (spirv-opt -O) sin tocar el traductor.
+f49 = os.path.join(raiz, 'host', 'gxm.c')
+s49 = open(f49, encoding='utf-8').read()
+a49 = '    int m = gpu_module(spv, n);\n    v3k_free(spv);\n'
+if 'PB_SPV_CARGA' not in s49:
+    if s49.count(a49) != 1: print('AVISO: parche 49 no aplicado (ancla)')
+    else:
+        b49 = ('#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p49 (PB_SPV_CARGA=carpeta: SPIR-V sustituto por programa) */\n'
+               '    {\n'
+               '        const char *carga = env_cached("PB_SPV_CARGA");\n'
+               '        if (carga) {\n'
+               '            char ruta[512]; snprintf(ruta, sizeof(ruta), "%s/%08X.spv", carga, gxp);\n'
+               '            FILE *fc = fopen(ruta, "rb");\n'
+               '            if (fc) {\n'
+               '                fseek(fc, 0, SEEK_END); long t = ftell(fc); fseek(fc, 0, SEEK_SET);\n'
+               '                uint32_t *alt = t > 20 ? (uint32_t *)malloc((size_t)t) : NULL;\n'
+               '                if (alt && fread(alt, 1, (size_t)t, fc) == (size_t)t && alt[0] == 0x07230203u) {\n'
+               '                    int m2 = gpu_module(alt, (size_t)t / 4);\n'
+               '                    if (m2) { static int nc; if (nc++ < 3 || tr()) printf("[v3k] gxp 0x%08X: SPIR-V de %s (%ld B, antes %zu B)\\n", gxp, carga, t, n * 4);\n'
+               '                              v3k_free(spv); free(alt); fclose(fc); g_real_ok++; *mod = m2; *out = info; return 1; }\n'
+               '                }\n'
+               '                free(alt); fclose(fc);\n'
+               '            }\n'
+               '        }\n'
+               '    }\n'
+               '#endif\n')
+        s49 = s49.replace(a49, b49 + a49, 1)
+        open(f49, 'w', encoding='utf-8').write(s49); cambios += 1
+
+# 50. Público «reducido» (2026-12-05): [android] publico=3 (o PB_PUBLICO=3). Como el cartón (atlas cada
+#     PB_PUBLICO_CADA fotogramas) y además solo se dibuja una de cada dos figuras de las gradas (cada figura es un
+#     instancia del mismo cuadro: se dobla el paso de los datos por instancia y se dibuja la mitad). El cartón solo ahorra CPU; las 47 tandas de figuras (~19 000 índices con
+#     descarte de píxeles) cuestan ~2 ms de GPU por fotograma a 285 MHz: así se quita la mitad sin vaciar la grada.
+#     publico: 0 sin, 1 completo, 2 cartón, 3 reducido.
+f50 = os.path.join(raiz, 'host', 'gxm.c')
+s50 = open(f50, encoding='utf-8').read()
+if 'g_pb_mitad' not in s50:
+    rep50 = [
+        ('static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv,',
+         '#ifdef __ANDROID__\nstatic int g_pb_mitad;   /* ANDROID p50: el draw en curso es de figuras del público y va a la mitad */\n#endif\n'
+         'static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv,'),
+        ('        for (uint32_t i = 0; i < icount; i++) g_idx[i] = g_vsrc[g_idx[i]] - crudo_lo;\n    if (crudo) g_crudo_si++; else g_crudo_no++;\n',
+         '        for (uint32_t i = 0; i < icount; i++) g_idx[i] = g_vsrc[g_idx[i]] - crudo_lo;\n'
+         '#ifdef __ANDROID__   /* p50: público reducido. Cada figura es una instancia del mismo cuadro: con el paso de los datos\n'
+         '                      * por instancia al doble y la mitad de instancias se dibuja una figura de cada dos. */\n'
+         '    if (g_pb_mitad && crudo && ninst > 1) {\n'
+         '        int hay = 0;\n'
+         '        for (int b = 0; b < clay.nbind && b < GPU_VLAY_MAXB; b++) if (clay.inst[b]) { hay = clay.stride[b] < 32768; if (!hay) break; }\n'
+         '        if (hay) {\n'
+         '            for (int b = 0; b < clay.nbind && b < GPU_VLAY_MAXB; b++) if (clay.inst[b]) clay.stride[b] *= 2;\n'
+         '            ninst = (ninst + 1) / 2;\n'
+         '            nv = nvb * ninst;\n'
+         '        }\n'
+         '    }\n'
+         '#endif\n'
+         '    if (crudo) g_crudo_si++; else g_crudo_no++;\n'),
+        ('    static int on = -1, cada = 10;   /* ANDROID p43: on = 1 sin público, 2 cartón, 0 completo */\n',
+         '    static int on = -1, cada = 10;   /* ANDROID p43: on = 1 sin público, 2 cartón, 0 completo; p50: 3 reducido */\n'
+         '    g_pb_mitad = 0;\n'),
+        ('        on = v == 2 ? 2 : v == 0 ? 1 : 0;\n',
+         '        on = v == 3 ? 3 : v == 2 ? 2 : v == 0 ? 1 : 0;\n'),
+        ('    if (!on) return 0;\n    uint32_t t = gpu_target_addr();\n',
+         '    if (on == 3) { static int dicho; if (!dicho++) puts("[publico] reducido: la mitad de las figuras, atlas como el carton"); }\n'
+         '    if (!on) return 0;\n    uint32_t t = gpu_target_addr();\n'),
+        ('    if (!cache[h].es) return 0;\n    uint32_t p = gxp_find(f->gxp, "CrowdSpriteTextureSampler");\n',
+         '    if (!cache[h].es) return 0;\n    g_pb_mitad = on == 3;\n    uint32_t p = gxp_find(f->gxp, "CrowdSpriteTextureSampler");\n'),
+    ]
+    ok50 = all(s50.count(a) == 1 for a, b in rep50)
+    if not ok50: print('AVISO: parche 50 no aplicado:', [a[:50] for a, b in rep50 if s50.count(a) != 1])
+    else:
+        for a, b in rep50: s50 = s50.replace(a, b, 1)
+        open(f50, 'w', encoding='utf-8').write(s50); cambios += 1
+
+# 51. Arranque directo al menú principal (2026-12-05): [android] arranque_rapido=1 (por defecto; 0 = como el
+#     original) o PB_ARRANQUE_RAPIDO. Con guion de pruebas (MLB15_PAD_GUION) va como el original, porque los guiones
+#     esperan la pantalla de título. Tres cosas:
+#     a) Logos (aviso, Sony, San Diego Studio, MLB 15): la máquina de estados de sub_8103010C tiene la fase en
+#        0x81E4FB38 (0 espera, 1 fundido de entrada, 2 logo quieto, 3 fundido de salida, 4 terminados, 5 fin). Los
+#        fundidos van por fotogramas (~42 cada uno), así que en cada fotograma, mientras la fase sea 0-3, se pone a 4:
+#        no se dibuja ningún logo.
+#     b) sub_81001B7A duerme hasta que el arranque lleve 5 s (tiempo mínimo del aviso, que con los logos ya se
+#        cumplía): sin logos era pantalla negra. Se salta esa pausa una vez (hilo principal, primeros 30 s).
+#     c) Pantalla de título: el juego ya trae la acción «SkipTitleOnWarmBoot» (sub_810393AE, lanza
+#        «TitleScreen_ToMain»), que en frío no actúa porque el byte +0xA5 del objeto vale 1. Se llama por la tabla de
+#        acciones (llamada indirecta): un gancho pone ese byte a 0 y el juego entra solo al menú principal.
+#     Medido: menú principal a los 7,5 s (antes 39 s).
+f51 = os.path.join(raiz, 'host', 'hle_display.c')
+s51 = open(f51, encoding='utf-8').read()
+if 'pb_arranque_rapido' not in s51:
+    a1 = 'unsigned port_display_frames(void) { return g_frames; }\n'
+    d1 = r'''#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: logos al instante) */
+int pb_arranque_rapido_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        extern int launcher_ini_int(const char *section, const char *key, int def);
+        const char *e = getenv("PB_ARRANQUE_RAPIDO");
+        /* con guion de pruebas (MLB15_PAD_GUION) el arranque es el original: los guiones esperan la pantalla de título */
+        on = e && *e ? atoi(e) != 0 : getenv("MLB15_PAD_GUION") ? 0 : launcher_ini_int("android", "arranque_rapido", 1) != 0;
+    }
+    return on;
+}
+static void pb_arranque_rapido(void) {
+    static int activo = -1;
+    if (activo < 0) { activo = pb_arranque_rapido_on(); if (activo) printf("[arranque] rápido: sin logos\n"); }
+    if (!activo) return;
+    uint32_t st = vita_read32(0x81E4FB38u);
+    if (st == 5 || g_frames > 3000) {   /* la máquina de los logos ya pasó por «terminados» */
+        printf("[arranque] logos saltados (fase %u) en el fotograma %u\n", st, g_frames);
+        activo = 0; return;
+    }
+    if (st <= 3) vita_write32(0x81E4FB38u, 4);   /* fase 4 = logos terminados: no se dibuja ninguno */
+}
+#endif
+'''
+    a2 = '    g_frames++;\n'
+    b2 = a2 + '#ifdef __ANDROID__\n    pb_arranque_rapido();   /* p51 */\n#endif\n'
+    if s51.count(a1) != 1 or s51.count(a2) != 1: print('AVISO: parche 51 no aplicado (hle_display.c)')
+    else:
+        s51 = s51.replace(a1, a1 + d1, 1).replace(a2, b2, 1)
+        open(f51, 'w', encoding='utf-8').write(s51); cambios += 1
+f51b = os.path.join(raiz, 'host', 'hle_mlb15.c')
+s51b = open(f51b, encoding='utf-8').read()
+if 'p51 (arranque rápido: sin los 5 s' not in s51b:
+    a3 = 'void vita_hle_sceKernelDelayThread(void) {\n    TRACE("sceKernelDelayThread");\n'
+    b3 = a3 + r'''#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: sin los 5 s mínimos del aviso) */
+    {   /* sub_81001B7A duerme hasta que el arranque lleve 5 s (5 001 000 us menos lo que ya pasó): era el tiempo
+         * mínimo del aviso de epilepsia, que con los logos sí se cumplía. Sin logos es pantalla negra: se salta
+         * una vez, solo en el hilo principal, en los primeros 30 s. */
+        extern int pb_arranque_rapido_on(void);
+        extern const char *port_current_thread_name(void);
+        static uint64_t t0; static int hecho;
+        uint64_t a = now_us(); if (!t0) t0 = a;
+        if (!hecho && r0 >= 1000000u && r0 <= 5001000u && a - t0 < 30000000ull && pb_arranque_rapido_on()) {
+            const char *t = port_current_thread_name();
+            if (t && !strcmp(t, "main")) { hecho = 1; printf("[arranque] pausa de %u us del hilo principal saltada\n", r0); r0 = 0; return; }
+        }
+    }
+#endif
+'''
+    if s51b.count(a3) != 1: print('AVISO: parche 51 no aplicado (hle_mlb15.c)')
+    else:
+        s51b = s51b.replace(a3, b3, 1)
+        open(f51b, 'w', encoding='utf-8').write(s51b); cambios += 1
+f51c = os.path.join(raiz, 'host', 'hooks.c')
+s51c = open(f51c, encoding='utf-8').read()
+if 'gancho_titulo' not in s51c:
+    a4 = 'void port_hooks_init(void) {\n'
+    b4 = r'''#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p51 (arranque rápido: SkipTitleOnWarmBoot también en frío) */
+static vita_fn g_titulo_orig;
+static void gancho_titulo(void) {
+    extern int pb_arranque_rapido_on(void);
+    uint32_t obj = r0, a5 = vita_read8(obj + 0xA5);
+    if (pb_arranque_rapido_on()) vita_write8(obj + 0xA5, 0);
+    g_titulo_orig();
+    printf("[arranque] SkipTitleOnWarmBoot: objeto 0x%08X, +0xA5 era %u -> devuelve %u\n", obj, a5, r0);
+    fflush(stdout);
+}
+#endif
+void port_hooks_init(void) {
+#ifdef __ANDROID__
+    g_titulo_orig = vita_dispatch_lookup(0x810393AE);
+    if (g_titulo_orig) vita_dispatch_override(0x810393AE, gancho_titulo);
+    printf("[arranque] gancho del título: %s\n", g_titulo_orig ? "instalado" : "no encontrado");
+#endif
+'''
+    if s51c.count(a4) != 1: print('AVISO: parche 51 no aplicado (hooks.c)')
+    else:
+        s51c = s51c.replace(a4, b4, 1)
+        open(f51c, 'w', encoding='utf-8').write(s51c); cambios += 1
+
+# 52. Tope de la espera de los semáforos sondeados (2026-12-13, plan de optimización, fase 1). Kinematics, KineCore,
+#     MultiTask y DataStream preguntan con espera 0 y duermen 1-2-4 ms en la variable de condición (despiertan al
+#     instante si alguien hace Signal). Medido (`medir_f0_base`): ~4 800 de los ~8 300 despertares por segundo del
+#     juego son de esos hilos. `PB_SEMA_TOPE=ms` cambia el último escalón (4 por defecto, como antes).
+f52 = os.path.join(raiz, 'host', 'hle_kernel.c')
+s52 = open(f52, encoding='utf-8').read()
+if 'pb_sema_ms' not in s52:
+    a1 = "SleepConditionVariableCS(&o->cv, &o->cs, ++t_failed_polls < 3 ? 1 : t_failed_polls < 40 ? 2 : 4);"
+    b1 = "SleepConditionVariableCS(&o->cv, &o->cs, pb_sema_ms(++t_failed_polls));"
+    a2 = "void vita_hle_sceKernelWaitSema(void) {\n"
+    b2 = r"""#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p52 (tope de la espera de los semáforos sondeados) */
+static DWORD pb_sema_ms(unsigned n) {
+    static int tope = -1;
+    if (tope < 0) {
+        const char *e = getenv("PB_SEMA_TOPE");
+        tope = e && *e ? atoi(e) : 4;
+        if (tope < 1) tope = 1;
+        printf("[sema] tope de espera de los sondeos: %d ms\n", tope);
+    }
+    return n < 3 ? 1 : n < 40 ? 2 : (DWORD)tope;
+}
+#endif
+void vita_hle_sceKernelWaitSema(void) {
+"""
+    if s52.count(a1) != 1 or s52.count(a2) != 1: print('AVISO: parche 52 no aplicado (hle_kernel.c)')
+    else:
+        s52 = s52.replace(a1, b1, 1).replace(a2, b2, 1)
+        open(f52, 'w', encoding='utf-8').write(s52); cambios += 1
+
+# 53. Caché de índices en la GPU (2026-12-13, plan de optimización, fase 3). Cada dibujo recorría sus índices 4-5 veces
+#     (mínimo/máximo, convertir, renumerar, lista de triángulos, copia a la cola y copia al búfer de índices: ~22 M/s).
+#     Ahora los índices del juego se suben una vez (16 bits si el juego los tiene en 16) a un búfer propio, se guardan
+#     su mínimo/máximo y en el dibujo crudo se usa vertexOffset = -mínimo en vez de restar a cada índice. Misma
+#     política que la caché de vértices (p21): clave puntero+tamaño, huella de comprobación, estable tras 8 iguales,
+#     dinámico tras 3 cambios. Además, con índices en rango compacto ya no se recorre g_vsrc para buscar mín/máx ni se
+#     renumera (era la identidad). `PB_SIN_CACHE_INDICES=1` la quita.
+def r53(s, a, b, nombre):
+    global ok53
+    if s.count(a) != 1:
+        print(f'AVISO: parche 53 no aplicado ({nombre}: {s.count(a)} coincidencias)'); ok53 = False; return s
+    return s.replace(a, b, 1)
+fg53 = os.path.join(raiz, 'host', 'gpu_vk.c')
+fx53 = os.path.join(raiz, 'host', 'gxm.c')
+g53 = open(fg53, encoding='utf-8').read()
+x53 = open(fx53, encoding='utf-8').read()
+if 'gpu_ic_busca' not in g53 and 'gpu_ic_busca' not in x53:
+    ok53 = True
+    # --- gpu_vk.c ---
+    g53 = r53(g53, "static void vb_normal(void) {   /* antes de un dibujo del camino viejo: binding 0 = g_vb desde 0 */\n",
+r"""#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p53 (caché de índices) */
+static int g_ib_otro;   /* 0: g_ib enlazado; 1/2: la caché de índices (16/32 bits) */
+static void ib_normal(void) {
+    if (!g_ib_otro) return;
+    vkCmdBindIndexBuffer(g_cmd, g_ib.buf, 0, VK_INDEX_TYPE_UINT32);
+    g_ib_otro = 0;
+}
+#else
+#define ib_normal() ((void)0)
+#endif
+static void vb_normal(void) {   /* antes de un dibujo del camino viejo: binding 0 = g_vb desde 0 */
+    ib_normal();
+""", 'vb_normal')
+    g53 = r53(g53, "    vkCmdBindIndexBuffer(g_cmd, g_ib.buf, 0, VK_INDEX_TYPE_UINT32);\n    /* el mutex queda tomado",
+"""    vkCmdBindIndexBuffer(g_cmd, g_ib.buf, 0, VK_INDEX_TYPE_UINT32);
+#ifdef __ANDROID__
+    g_ib_otro = 0;
+#endif
+    /* el mutex queda tomado""", 'escena')
+    g53 = r53(g53, "static void vc_inicio_escena(void) { if (g_vc_lleno) { ctx_complete_all(); g_vc_gen++; g_vc_off = 0; g_vc_lleno = 0; } }\n",
+r"""static uint32_t g_ic_off, g_ic_gen = 1;   /* p53: caché de índices */
+static int g_ic_lleno;
+static void vc_inicio_escena(void) {
+    if (g_vc_lleno || g_ic_lleno) ctx_complete_all();
+    if (g_vc_lleno) { g_vc_gen++; g_vc_off = 0; g_vc_lleno = 0; }
+    if (g_ic_lleno) { g_ic_gen++; g_ic_off = 0; g_ic_lleno = 0; }
+}
+""", 'vc_inicio_escena')
+    g53 = r53(g53, "    *buf = g_vc.buf; *off = e->off; return 1;\n}\n#endif\nstatic void draw_v3k_x(",
+r"""    *buf = g_vc.buf; *off = e->off; return 1;
+}
+/* p53: caché de índices. El hilo de dibujo la consulta (gpu_ic_busca) y escribe en ella; el hilo GPU solo enlaza. */
+#define IC_SIZE (16u << 20)
+#define IC_ENT  16384
+typedef struct { const uint8_t *p; uint32_t n, off, hash, estable, chk, gen, cambios, ni, lo, hi; uint8_t dinamico, clave; } IcEnt;
+static Buffer g_icb;
+static int g_ic_on = -1;
+static IcEnt g_ice[IC_ENT];
+unsigned long g_ic_si, g_ic_no, g_ic_din;
+static struct { uint32_t off, ni, t16, listo; int32_t vtx; } g_ic_sel;   /* lo último encontrado (hilo de dibujo) */
+static struct { int on; uint32_t off, t16; int32_t vtx; } g_ic_cur;      /* el dibujo que se envía ahora (draw_v3k_x) */
+/* Lista de triángulos con los valores originales (sin restar el mínimo) en la caché; también su mínimo/máximo. */
+static int ic_copia(IcEnt *e, const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype) {
+    uint32_t sz = u32 ? 4u : 2u;
+    uint32_t nt = ptype == 0 ? icount / 3 * 3 : icount >= 3 ? (icount - 2) * 3 : 0;
+    if (!nt) return 0;
+    uint32_t off = (g_ic_off + 15u) & ~15u;
+    if (off + nt * sz > IC_SIZE) { g_ic_lleno = 1; return 0; }   /* lleno: se vacía al empezar la escena siguiente */
+    uint8_t *dst = (uint8_t *)g_icb.ptr + off;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    if (u32) {
+        for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; }
+        uint32_t *d = (uint32_t *)dst, k = 0;
+        if (ptype == 0) memcpy(dst, ip, (size_t)nt * 4u);
+        else for (uint32_t i = 0; i + 2 < icount; i++) {
+            uint32_t a0, a1, a2;
+            if (ptype == 3) { memcpy(&a0, ip + 4 * i, 4); memcpy(&a1, ip + 4 * (i + 1), 4); if (i & 1) { uint32_t t = a0; a0 = a1; a1 = t; } }
+            else { memcpy(&a0, ip, 4); memcpy(&a1, ip + 4 * (i + 1), 4); }
+            memcpy(&a2, ip + 4 * (i + 2), 4);
+            d[k++] = a0; d[k++] = a1; d[k++] = a2;
+        }
+    } else {
+        const uint16_t *h = (const uint16_t *)ip;
+        for (uint32_t i = 0; i < icount; i++) { uint32_t x = h[i]; if (x < lo) lo = x; if (x > hi) hi = x; }
+        uint16_t *d = (uint16_t *)dst; uint32_t k = 0;
+        if (ptype == 0) memcpy(dst, ip, (size_t)nt * 2u);
+        else if (ptype == 3) for (uint32_t i = 0; i + 2 < icount; i++) {
+            uint16_t a0 = h[i], a1 = h[i + 1];
+            if (i & 1) { uint16_t t = a0; a0 = a1; a1 = t; }
+            d[k++] = a0; d[k++] = a1; d[k++] = h[i + 2];
+        } else for (uint32_t i = 1; i + 1 < icount; i++) { d[k++] = h[0]; d[k++] = h[i]; d[k++] = h[i + 1]; }
+    }
+    e->off = off; e->gen = g_ic_gen; e->ni = nt; e->lo = lo; e->hi = hi;
+    g_ic_off = off + nt * sz;
+    return 1;
+}
+int gpu_ic_busca(const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype, uint32_t *lo, uint32_t *hi, uint32_t *ni) {
+    g_ic_sel.listo = 0;
+    if (g_ic_on < 0) {
+        const char *ev = getenv("PB_SIN_CACHE_INDICES");
+        g_ic_on = !(ev && *ev == '1') && buffer_new(&g_icb, IC_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        printf("[icache] caché de índices: %s\n", g_ic_on ? "sí" : "no");
+    }
+    if (!g_ic_on || !g_ok || !ip || icount < 3) return 0;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[icache] aciertos %lu, copias %lu, dinamicos %lu, usado %u KB\n", g_ic_si, g_ic_no, g_ic_din, g_ic_off >> 10); }
+    extern unsigned port_display_frames(void);
+    uint32_t fr = port_display_frames();
+    uint32_t n = icount * (u32 ? 4u : 2u);
+    uint8_t clave = (uint8_t)(ptype | (u32 ? 8u : 0u));
+    uint32_t h = (uint32_t)((((uintptr_t)ip >> 1) ^ n * 2654435761u) * 0x9E3779B1u) & (IC_ENT - 1);
+    IcEnt *e = NULL, *libre = NULL;
+    for (int k = 0; k < 8; k++) {
+        IcEnt *c = &g_ice[(h + (uint32_t)k) & (IC_ENT - 1)];
+        if (c->p == ip && c->n == n && c->clave == clave) { e = c; break; }
+        if (!c->p && !libre) libre = c;
+    }
+    if (!e) {
+        if (!libre) libre = &g_ice[h];   /* sustituir */
+        e = libre; memset(e, 0, sizeof(*e)); e->p = ip; e->n = n; e->clave = clave;
+        e->hash = vc_hash(ip, n); e->chk = fr;
+        if (!ic_copia(e, ip, icount, u32, ptype)) { e->p = NULL; return 0; }
+        g_ic_no++;
+        goto listo;
+    }
+    if (e->dinamico) { g_ic_din++; return 0; }
+    if (e->gen == g_ic_gen && e->estable >= 8 && fr - e->chk < 8) { g_ic_si++; goto listo; }
+    {
+        uint32_t x = vc_hash(ip, n);
+        e->chk = fr;
+        if (x == e->hash && e->gen == g_ic_gen) { e->estable++; g_ic_si++; goto listo; }
+        if (x != e->hash) { e->hash = x; e->estable = 0; if (++e->cambios >= 3) { e->dinamico = 1; g_ic_din++; return 0; } }
+        if (!ic_copia(e, ip, icount, u32, ptype)) return 0;
+        g_ic_no++;
+    }
+listo:
+    *lo = e->lo; *hi = e->hi; *ni = e->ni;
+    g_ic_sel.off = e->off; g_ic_sel.ni = e->ni; g_ic_sel.t16 = !u32;
+    return 1;
+}
+/* El próximo gpu_draw_v3k_crudo usa lo encontrado con vertexOffset = vtx (-mínimo). */
+void gpu_ic_usar(int32_t vtx) { g_ic_sel.vtx = vtx; g_ic_sel.listo = 1; }
+#endif
+static void draw_v3k_x(""", 'ic')
+    g53 = r53(g53, "    uint32_t vbytes = nv * stride, ibytes = ni * 4u;\n    uint16_t vlay = 0;\n",
+"""    uint32_t vbytes = nv * stride, ibytes = ni * 4u;
+#ifdef __ANDROID__
+    if (g_ic_cur.on) ibytes = 0;   /* p53: los índices ya están en la caché */
+#endif
+    uint16_t vlay = 0;
+""", 'ibytes')
+    g53 = r53(g53, "    memcpy((uint8_t *)g_ib.ptr + g_ib_off, idx, ibytes);\n    double e7 = prof_now();",
+"""    if (ibytes) memcpy((uint8_t *)g_ib.ptr + g_ib_off, idx, ibytes);
+    double e7 = prof_now();""", 'memcpy ib')
+    g53 = r53(g53, "        g_vb_crudo = 1;\n        vkCmdDrawIndexed(g_cmd, ni, ninst, g_ib_off / 4u, 0, 0);\n",
+"""        g_vb_crudo = 1;
+#ifdef __ANDROID__
+        if (g_ic_cur.on) {   /* p53 */
+            int quiere = g_ic_cur.t16 ? 1 : 2;
+            if (g_ib_otro != quiere) {
+                vkCmdBindIndexBuffer(g_cmd, g_icb.buf, 0, g_ic_cur.t16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                g_ib_otro = quiere;
+            }
+            vkCmdDrawIndexed(g_cmd, ni, ninst, g_ic_cur.off / (g_ic_cur.t16 ? 2u : 4u), g_ic_cur.vtx, 0);
+        } else {
+            ib_normal();
+            vkCmdDrawIndexed(g_cmd, ni, ninst, g_ib_off / 4u, 0, 0);
+        }
+#else
+        vkCmdDrawIndexed(g_cmd, ni, ninst, g_ib_off / 4u, 0, 0);
+#endif
+""", 'drawindexed')
+    g53 = r53(g53, "    uint32_t texmask;\n    GpuTexture tex[16];\n} CqDraw;",
+"""    uint32_t texmask;
+    GpuTexture tex[16];
+    uint32_t ic_on, ic_off, ic_t16; int32_t ic_vtx;   /* p53 */
+} CqDraw;""", 'CqDraw')
+    g53 = r53(g53, "        g_pre_activo = 1;\n        gpu_draw_v3k_crudo_impl(",
+"""        g_pre_activo = 1;
+        g_ic_cur.on = (int)r->ic_on; g_ic_cur.off = r->ic_off; g_ic_cur.t16 = r->ic_t16; g_ic_cur.vtx = r->ic_vtx;
+        gpu_draw_v3k_crudo_impl(""", 'cq_ejecuta 1')
+    g53 = r53(g53, "        g_pre_activo = 0;\n    } else if (r->tipo == CQ_V3K) {",
+"""        g_pre_activo = 0;
+        g_ic_cur.on = 0;
+    } else if (r->tipo == CQ_V3K) {""", 'cq_ejecuta 2')
+    g53 = r53(g53, "    if (g_vc_lleno) {   /* caché de vértices llena: vaciar con todo parado */",
+                   "    if (g_vc_lleno || g_ic_lleno) {   /* caché de vértices o de índices llena: vaciar con todo parado */", 'lleno')
+    g53 = r53(g53, """    if (g_pb_soy_gpu || !cq_activo() || !g_ok || !(pb_async_activo() ? g_pb_en_escena : g_cur != NULL) || !lay) {
+        cq_vacia();
+        gpu_draw_v3k_crudo_impl(d, vsm, fsm, nloc, lay, bdata, bbytes, ninst, nv, idx, ni, vinfo, vinfo_bytes, finfo,
+                                finfo_bytes, vdata, vbytes_data, fdata, fbytes_data, viewport, tex);
+        return;
+    }""", """    int ic = (int)g_ic_sel.listo;   /* p53: índices en la caché (gpu_ic_usar justo antes) */
+    g_ic_sel.listo = 0;
+    if (g_pb_soy_gpu || !cq_activo() || !g_ok || !(pb_async_activo() ? g_pb_en_escena : g_cur != NULL) || !lay) {
+        cq_vacia();
+        if (ic) { g_ic_cur.on = 1; g_ic_cur.off = g_ic_sel.off; g_ic_cur.t16 = g_ic_sel.t16; g_ic_cur.vtx = g_ic_sel.vtx; }
+        gpu_draw_v3k_crudo_impl(d, vsm, fsm, nloc, lay, bdata, bbytes, ninst, nv, idx, ni, vinfo, vinfo_bytes, finfo,
+                                finfo_bytes, vdata, vbytes_data, fdata, fbytes_data, viewport, tex);
+        g_ic_cur.on = 0;
+        return;
+    }""", 'crudo sincrono')
+    g53 = r53(g53, "    uint8_t *p = cq_nuevo(CQ_CRUDO, d, vsm, fsm, nloc, idx, ni, vinfo,",
+                   "    uint8_t *p = cq_nuevo(CQ_CRUDO, d, vsm, fsm, nloc, idx, ic ? 0u : ni, vinfo,", 'cq_nuevo')
+    g53 = r53(g53, "    r->lay = *lay; r->ninst = ninst; r->nv = nv;\n",
+"""    r->lay = *lay; r->ninst = ninst; r->nv = nv;
+    r->ni = ni; r->ic_on = (uint32_t)ic; r->ic_off = g_ic_sel.off; r->ic_t16 = g_ic_sel.t16; r->ic_vtx = g_ic_sel.vtx;
+""", 'registro')
+    # --- gxm.c ---
+    x53 = r53(x53, "/* Índices g_idx (icount por instancia) a lista de triángulos en g_tri (tiras y\n",
+r"""#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p53 (caché de índices) */
+static int g_pb_rango;              /* índices en rango compacto: g_vsrc[i] = g_pb_rlo + i y g_idx = original - g_pb_rlo */
+static uint32_t g_pb_rlo;
+static int g_ic_pend, g_ic_hit;     /* índices en la caché de la GPU: g_idx/g_vsrc aún sin rellenar */
+static const uint8_t *g_ic_ip;
+static int g_ic_u32;
+static uint32_t g_ic_n, g_ic_nvb, g_ic_ni;
+extern int gpu_ic_busca(const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype, uint32_t *lo, uint32_t *hi, uint32_t *ni);
+extern void gpu_ic_usar(int32_t vtx);
+/* Para los caminos que sí usan g_idx/g_vsrc (no crudos, genérico, sombras). */
+static void pb_ic_materializa(void) {
+    if (!g_ic_pend) return;
+    g_ic_pend = 0;
+    uint32_t lo = g_pb_rlo;
+    for (uint32_t i = 0; i < g_ic_nvb; i++) g_vsrc[i] = lo + i;
+    if (g_ic_u32) { for (uint32_t i = 0; i < g_ic_n; i++) { uint32_t x; memcpy(&x, g_ic_ip + 4 * i, 4); g_idx[i] = x - lo; } }
+    else { const uint16_t *h16 = (const uint16_t *)g_ic_ip; for (uint32_t i = 0; i < g_ic_n; i++) g_idx[i] = (uint32_t)h16[i] - lo; }
+}
+#endif
+/* Índices g_idx (icount por instancia) a lista de triángulos en g_tri (tiras y
+""", 'decl')
+    x53 = r53(x53, "static uint32_t build_tris(uint32_t ptype, uint32_t icount, uint32_t nvb, uint32_t ninst) {\n    uint32_t nt = 0;\n",
+"""static uint32_t build_tris(uint32_t ptype, uint32_t icount, uint32_t nvb, uint32_t ninst) {
+    uint32_t nt = 0;
+#ifdef __ANDROID__
+    pb_ic_materializa();
+#endif
+""", 'build_tris')
+    x53 = r53(x53, "    uint32_t lo = maxsrc;\n    for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] < lo) lo = g_vsrc[i];\n",
+"""    uint32_t lo = maxsrc;
+#ifdef __ANDROID__
+    if (g_pb_rango) lo = g_pb_rlo; else   /* p53 */
+#endif
+    for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] < lo) lo = g_vsrc[i];
+""", 'prepara lo')
+    x53 = r53(x53, """    if (crudo == 2)   /* rango seguido: índices = original - lo (g_idx tenía la posición en g_vsrc) */
+        for (uint32_t i = 0; i < icount; i++) g_idx[i] = g_vsrc[g_idx[i]] - crudo_lo;
+""", """#ifdef __ANDROID__
+    int pb_ic = 0;   /* p53 */
+    if (g_ic_pend) { if (crudo == 2 && g_ic_hit) pb_ic = 1; else pb_ic_materializa(); }
+    if (crudo == 2 && !g_pb_rango)   /* con rango compacto ya es original - lo */
+#else
+    if (crudo == 2)   /* rango seguido: índices = original - lo (g_idx tenía la posición en g_vsrc) */
+#endif
+        for (uint32_t i = 0; i < icount; i++) g_idx[i] = g_vsrc[g_idx[i]] - crudo_lo;
+""", 'renumera')
+    x53 = r53(x53, "    uint32_t nt = build_tris(ptype, icount, nvb, crudo ? 1 : ninst);   /* crudo: instancias de verdad (vkCmdDrawIndexed) */\n",
+"""#ifdef __ANDROID__
+    uint32_t nt = pb_ic ? g_ic_ni : build_tris(ptype, icount, nvb, crudo ? 1 : ninst);   /* p53 */
+#else
+    uint32_t nt = build_tris(ptype, icount, nvb, crudo ? 1 : ninst);   /* crudo: instancias de verdad (vkCmdDrawIndexed) */
+#endif
+""", 'nt')
+    x53 = r53(x53, "    if (crudo)\n        gpu_draw_v3k_crudo(&d, v->v3k_mod,",
+"""#ifdef __ANDROID__
+    if (crudo && pb_ic) gpu_ic_usar(-(int32_t)g_pb_rlo);   /* p53 */
+#endif
+    if (crudo)
+        gpu_draw_v3k_crudo(&d, v->v3k_mod,""", 'usar')
+    x53 = r53(x53, """    {
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        if (u32) { for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; } }
+        else { const uint16_t *h16 = (const uint16_t *)ip; for (uint32_t i = 0; i < icount; i++) { uint32_t x = h16[i]; if (x < lo) lo = x; if (x > hi) hi = x; } }
+        if (icount && hi < MAX_INDEX_VALUE && hi - lo < MAX_DRAW_VERTS && hi - lo + 1 <= icount + icount / 2 + 64) {
+            nvb = hi - lo + 1;
+""", """    g_pb_rango = 0; g_ic_pend = 0; g_ic_hit = 0;   /* p53 */
+    {
+        uint32_t lo = 0xFFFFFFFFu, hi = 0;
+        int ich = crudo_permitido() && !rec_on() && !scene_dump() && gpu_ic_busca(ip, icount, u32, ptype, &lo, &hi, &g_ic_ni);
+        if (ich) {}   /* p53: mínimo/máximo guardados con la caché */
+        else if (u32) { for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; } }
+        else { const uint16_t *h16 = (const uint16_t *)ip; for (uint32_t i = 0; i < icount; i++) { uint32_t x = h16[i]; if (x < lo) lo = x; if (x > hi) hi = x; } }
+        if (icount && hi < MAX_INDEX_VALUE && hi - lo < MAX_DRAW_VERTS && hi - lo + 1 <= icount + icount / 2 + 64) {
+            nvb = hi - lo + 1;
+            g_pb_rango = 1; g_pb_rlo = lo;
+            if (ich) { g_ic_pend = g_ic_hit = 1; g_ic_ip = ip; g_ic_u32 = u32; g_ic_n = icount; g_ic_nvb = nvb; goto indices_listos; }
+""", 'minmax')
+    x53 = r53(x53, "    uint32_t maxsrc = 0;\n    for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] > maxsrc) maxsrc = g_vsrc[i];\n    if (nvb > MAX_DRAW_VERTS)",
+"""    uint32_t maxsrc = 0;
+#ifdef __ANDROID__
+    if (g_pb_rango) maxsrc = g_pb_rlo + nvb - 1; else   /* p53 */
+#endif
+    for (uint32_t i = 0; i < nvb; i++) if (g_vsrc[i] > maxsrc) maxsrc = g_vsrc[i];
+    if (nvb > MAX_DRAW_VERTS)""", 'maxsrc')
+    x53 = r53(x53, "        if (raw) return;   /* el camino genérico no sabe escribir U16x4 */\n    }\n",
+"""        if (raw) return;   /* el camino genérico no sabe escribir U16x4 */
+    }
+#ifdef __ANDROID__
+    pb_ic_materializa();   /* p53: draw_real y el genérico leen g_vsrc/g_idx */
+#endif
+""", 'generico')
+    if ok53:
+        open(fg53, 'w', encoding='utf-8').write(g53); open(fx53, 'w', encoding='utf-8').write(x53); cambios += 1
+
+# 54. Vértices que la tarjeta no lee, reempaquetados una vez (2026-12-16, plan de optimización, fase 4). El ~20 % de los
+#     dibujos iba por el camino viejo (cada vértice a vec4 float en la CPU, 15-20 us por dibujo frente a 0,3 us) porque
+#     el Adreno no lee 3 componentes de 8 bits (U8x3) o porque el registro está desalineado (F16x4 + U8x3 = 11 bytes).
+#     Medido: esos vértices no cambian entre fotogramas. Se copian a un registro alineado a 4 (3 componentes pasan a 4
+#     con w = 1; U8/S8 sin normalizar, que el Adreno 730 tampoco lee con 4, a F16, exacto; el resto a F32) en memoria propia y siguen por el camino crudo y la caché de vértices (p21). Las direcciones no se
+#     reutilizan hasta que la caché de vértices se vacía (gpu_vc_pide_vaciar). `PB_SIN_REEMPAQUE=1` lo quita.
+def r54(s, a, b, nombre):
+    global ok54
+    if s.count(a) != 1:
+        print(f'AVISO: parche 54 no aplicado ({nombre}: {s.count(a)} coincidencias)'); ok54 = False; return s
+    return s.replace(a, b, 1)
+g54 = open(fg53, encoding='utf-8').read()
+x54 = open(fx53, encoding='utf-8').read()
+if 'gpu_vc_pide_vaciar' not in g54 and 'gpu_vc_pide_vaciar' not in x54:
+    ok54 = True
+    g54 = r54(g54, "static int g_vc_on = -1;\n", """static int g_vc_on = -1;
+uint32_t gpu_vc_gen(void) { return g_vc_gen; }   /* p54 */
+void gpu_vc_pide_vaciar(void) { g_vc_lleno = 1; }
+""", 'gen')
+    x54 = r54(x54, "/* Devuelve 1 (vértices en el orden de g_vsrc), 2 (rango seguido", r"""#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p54 (vértices reempaquetados) */
+extern uint32_t gpu_vc_gen(void);
+extern void gpu_vc_pide_vaciar(void);
+#define RE_SIZE (32u << 20)
+#define RE_ENT  8192
+typedef struct { uint8_t n, stride; struct { uint8_t fmt, comps, off; uint16_t src; } a[16]; } ReForma;
+typedef struct { const uint8_t *p; uint32_t span, stride, forma, off, chk, estable, cambios; uint64_t hash; uint8_t dinamico; } ReEnt;
+static ReEnt g_re[RE_ENT];
+static uint8_t *g_re_mem;
+static uint32_t g_re_off, g_re_gen_llena;
+static int g_re_llena;
+static unsigned long g_re_si, g_re_no, g_re_din;
+static int re_activo(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PB_SIN_REEMPAQUE");
+        on = !(e && *e == '1') && (g_re_mem = (uint8_t *)malloc(RE_SIZE)) != NULL;
+        printf("[reempaque] vértices reempaquetados: %s\n", on ? "sí" : "no");
+    }
+    return on;
+}
+static uint64_t re_hash(const uint8_t *p, size_t n) {
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29; }
+    for (; i < n; i++) h = (h ^ p[i]) * 0x100000001B3ull;
+    return h ^ (h >> 32);
+}
+/* w = 1.0 en cada formato GXM (lo que ponía el camino viejo en el componente que falta) */
+static void re_uno(uint8_t fmt, uint8_t *d) {
+    static const uint16_t u[9] = { 1, 1, 1, 1, 255, 127, 65535, 32767, 0x3C00 };
+    if (fmt == 9) { float f = 1.0f; memcpy(d, &f, 4); }
+    else if (comp_size(fmt) == 1) d[0] = (uint8_t)u[fmt];
+    else memcpy(d, &u[fmt], 2);
+}
+/* A qué se pasa un atributo: *df/*dc formato y componentes de destino. 0 copia, 1 copia con w = 1, 2 a F16, 3 a F32. */
+static int re_destino(uint8_t fmt, int comps, uint8_t *df, uint8_t *dc) {
+    *df = fmt; *dc = (uint8_t)comps;
+    if (gpu_vfmt_ok(fmt, (uint8_t)comps)) return 0;
+    if (comps == 3 && gpu_vfmt_ok(fmt, 4)) { *dc = 4; return 1; }
+    if (fmt <= 1) { *df = 8; *dc = comps <= 2 ? 2 : 4; return 2; }
+    *df = 9;
+    return 3;
+}
+static uint16_t re_h16(int v) {   /* entero de -128..255 a F16, exacto */
+    uint32_t s = v < 0 ? 0x8000u : 0u, a = (uint32_t)(v < 0 ? -v : v), e = 0;
+    if (!a) return 0;
+    while (a >> (e + 1)) e++;
+    return (uint16_t)(s | (e + 15u) << 10 | ((a << (10u - e)) & 0x3FFu));
+}
+/* [p, p + span*stride) (los últimos need bytes del último registro) con la forma fo; NULL: camino viejo. */
+static const uint8_t *re_busca(const uint8_t *p, uint32_t span, uint32_t stride, uint32_t need, const ReForma *fo) {
+    extern unsigned port_display_frames(void);
+    if (g_re_llena) {   /* llena: se empieza de cero cuando la caché de vértices ya se vació (las direcciones se repiten) */
+        if (gpu_vc_gen() == g_re_gen_llena) return NULL;
+        memset(g_re, 0, sizeof(g_re)); g_re_off = 0; g_re_llena = 0;
+    }
+    uint32_t fr = port_display_frames(), forma = (uint32_t)re_hash((const uint8_t *)fo, sizeof(*fo));
+    size_t nb = (size_t)(span - 1) * stride + need;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[reempaque] aciertos %lu, conversiones %lu, dinamicos %lu, usado %u KB\n", g_re_si, g_re_no, g_re_din, g_re_off >> 10); }
+    uint32_t h = (uint32_t)(((uintptr_t)p ^ (uint64_t)span * 2654435761u ^ forma) * 0x9E3779B97F4A7C15ull >> 40) & (RE_ENT - 1);
+    ReEnt *e = NULL, *libre = NULL;
+    for (uint32_t k = 0; k < 8; k++) {
+        ReEnt *c = &g_re[(h + k) & (RE_ENT - 1)];
+        if (c->p == p && c->span == span && c->stride == stride && c->forma == forma) { e = c; break; }
+        if (!c->p && !libre) libre = c;
+    }
+    uint64_t x;
+    if (e) {
+        if (e->dinamico) { g_re_din++; return NULL; }
+        if (e->estable >= 8 && fr - e->chk < 8) { g_re_si++; return g_re_mem + e->off; }
+        x = re_hash(p, nb);
+        e->chk = fr;
+        if (x == e->hash) { e->estable++; g_re_si++; return g_re_mem + e->off; }
+        e->estable = 0;
+        if (++e->cambios >= 3) { e->dinamico = 1; g_re_din++; return NULL; }
+    } else {
+        e = libre ? libre : &g_re[h];
+        memset(e, 0, sizeof(*e));
+        x = re_hash(p, nb);
+    }
+    uint32_t off = (g_re_off + 15u) & ~15u;
+    size_t tam = (size_t)span * fo->stride;
+    if (off + tam > RE_SIZE) { e->p = NULL; g_re_llena = 1; g_re_gen_llena = gpu_vc_gen(); gpu_vc_pide_vaciar(); return NULL; }
+    uint8_t *dst = g_re_mem + off;
+    memset(dst, 0, tam);
+    for (uint32_t k = 0; k < fo->n; k++) {
+        uint32_t cs = comp_size(fo->a[k].fmt), comps = fo->a[k].comps & 15u, m = cs * comps;
+        int modo = fo->a[k].comps >> 4;
+        for (uint32_t i = 0; i < span; i++) {
+            uint8_t *d = dst + (size_t)i * fo->stride + fo->a[k].off;
+            const uint8_t *o = p + (size_t)i * stride + fo->a[k].src;
+            if (modo <= 1) {
+                memcpy(d, o, m);
+                if (modo) re_uno(fo->a[k].fmt, d + m);
+            } else if (modo == 2) {   /* lo que falta: y, z = 0 y w = 1, como el camino viejo */
+                uint16_t h[4] = { 0, 0, 0, 0x3C00 };
+                for (uint32_t q = 0; q < comps; q++) h[q] = re_h16(fo->a[k].fmt ? (int)(int8_t)o[q] : (int)o[q]);
+                memcpy(d, h, comps <= 2 ? 4u : 8u);
+            } else for (uint32_t q = 0; q < comps; q++) { float x = read_comp(o, fo->a[k].fmt, (int)q); memcpy(d + 4 * q, &x, 4); }
+        }
+    }
+    e->p = p; e->span = span; e->stride = stride; e->forma = forma; e->off = off; e->chk = fr; e->hash = x;
+    g_re_off = off + (uint32_t)tam; g_re_no++;
+    return dst;
+}
+#endif
+/* Devuelve 1 (vértices en el orden de g_vsrc), 2 (rango seguido""", 'funciones')
+    x54 = r54(x54, "    for (int i = 0; i < 16; i++) smap[i] = -1;\n    for (uint32_t k = 0; k < vi->nattr; k++) {\n        const V3kAttr *va = &vi->attr[k];\n        if (va->semantic || va->loc >= nloc) continue;\n        const Attr *a = NULL;\n        for (int q = 0; q < v->nattr; q++) if (v->attr[q].reg == va->reg) { a = &v->attr[q]; break; }\n        if (!a || a->stream >= 16 || !streams[a->stream]) continue;\n        if (va->regformat) { g_crudo_por[1]++; return 0; }",
+"    uint32_t pb_re = 0;   /* p54: bindings que hay que reempaquetar */\n    for (int i = 0; i < 16; i++) smap[i] = -1;\n    for (uint32_t k = 0; k < vi->nattr; k++) {\n        const V3kAttr *va = &vi->attr[k];\n        if (va->semantic || va->loc >= nloc) continue;\n        const Attr *a = NULL;\n        for (int q = 0; q < v->nattr; q++) if (v->attr[q].reg == va->reg) { a = &v->attr[q]; break; }\n        if (!a || a->stream >= 16 || !streams[a->stream]) continue;\n        if (va->regformat) { g_crudo_por[1]++; return 0; }", 'bucle')
+    x54 = r54(x54, "        if (comps < 1 || comps > 4 || a->format > 9 || !gpu_vfmt_ok(a->format, (uint8_t)comps)) { g_crudo_por[2]++; return 0; }\n        uint32_t stride = v->stride[a->stream], cs = comp_size(a->format);\n        if (a->offset % cs || stride % cs || stride > 2048 || a->offset > 2047) { g_crudo_por[3]++; return 0; }\n",
+"""        int pb_malo = 0;
+#ifdef __ANDROID__   /* p54: formato no admitido (3 componentes) o registro desalineado: se reempaqueta el flujo */
+        if (comps >= 1 && comps <= 4 && a->format <= 9 && re_activo()) {
+            uint8_t df, dc;
+            uint32_t st = v->stride[a->stream], c1 = comp_size(a->format);
+            pb_malo = (re_destino(a->format, comps, &df, &dc) || a->offset % c1 || st % c1) && gpu_vfmt_ok(df, dc) &&
+                      st && st <= 2048 && a->offset <= 2047 && !(v->index_source[a->stream] & 2);
+        }
+#endif
+        if (!pb_malo && (comps < 1 || comps > 4 || a->format > 9 || !gpu_vfmt_ok(a->format, (uint8_t)comps))) { g_crudo_por[2]++; return 0; }
+        uint32_t stride = v->stride[a->stream], cs = comp_size(a->format);
+        if (!pb_malo && (a->offset % cs || stride % cs || stride > 2048 || a->offset > 2047)) { g_crudo_por[3]++; return 0; }
+""", 'motivos')
+    x54 = r54(x54, "        uint32_t end = a->offset + cs * (uint32_t)comps;\n        if (end > need[b]) need[b] = end;\n",
+"        if (pb_malo) pb_re |= 1u << b;\n        uint32_t end = a->offset + cs * (uint32_t)comps;\n        if (end > need[b]) need[b] = end;\n", 'marca')
+    x54 = r54(x54, "    *lo_out = lo;\n    for (uint32_t b = 0; b < lay->nbind; b++) {\n", """    *lo_out = lo;
+#ifdef __ANDROID__   /* p54 */
+    const uint8_t *pb_dat[GPU_VLAY_MAXB] = { 0 };
+    if (pb_re) {
+        if (!rango) { g_crudo_por[9]++; return 0; }
+        for (uint32_t b = 0; b < lay->nbind; b++) {
+            if (!(pb_re >> b & 1)) continue;
+            uint32_t st = lay->stride[b], o = 0;
+            if (st < need[b]) { g_crudo_por[6]++; return 0; }
+            const uint8_t *base = (const uint8_t *)vita_mem_ptr(streams[bstream[b]], maxsrc * st + need[b]);
+            if (!base) { g_crudo_por[8]++; return 0; }
+            ReForma fo; memset(&fo, 0, sizeof(fo));
+            for (uint32_t l = 0; l < nloc && l < 16; l++) {
+                if (lay->loc_bind[l] != b) continue;
+                uint8_t fm = lay->loc_fmt[l] >> 4, cc = lay->loc_fmt[l] & 15, df, dc;
+                int modo = re_destino(fm, cc, &df, &dc);
+                fo.a[fo.n].fmt = fm; fo.a[fo.n].comps = (uint8_t)(cc | modo << 4);
+                fo.a[fo.n].src = lay->loc_off[l]; fo.a[fo.n].off = (uint8_t)o; fo.n++;
+                lay->loc_off[l] = (uint16_t)o; lay->loc_fmt[l] = (uint8_t)(df << 4 | dc);
+                o += (comp_size(df) * (uint32_t)dc + 3u) & ~3u;
+            }
+            if (!fo.n || o > 252) { g_crudo_por[10]++; return 0; }
+            fo.stride = (uint8_t)o;
+            pb_dat[b] = re_busca(base + (size_t)lo * st, span, st, need[b], &fo);
+            if (!pb_dat[b]) { g_crudo_por[11]++; return 0; }
+            lay->stride[b] = (uint16_t)o; need[b] = o;
+        }
+    }
+#endif
+    for (uint32_t b = 0; b < lay->nbind; b++) {
+#ifdef __ANDROID__
+        if (pb_dat[b]) { bdata[b] = pb_dat[b]; bbytes[b] = span * lay->stride[b]; continue; }
+#endif
+""", 'datos')
+    if ok54:
+        open(fg53, 'w', encoding='utf-8').write(g54); open(fx53, 'w', encoding='utf-8').write(x54); cambios += 1
+
+# 55. Hilo GPU más ligero (2026-12-16, plan de optimización). Perfil del hilo: ~8 % en la huella byte a byte de los 16
+#     descriptores de texturas (384 bytes por dibujo), más pedir y escribir conjuntos nuevos en cada escena y copias desde
+#     una cola de 48 MB que da la vuelta entera (datos siempre fuera de la caché del procesador).
+#     - Conjuntos de 16 texturas permanentes entre escenas (pool propio). Solo dependen de vistas y samplers: cuando se
+#       destruye una vista (dead_flush) o se llena, se dejan de usar y se vacían al empezar la escena siguiente con todo
+#       parado. `PB_SIN_SETS_FIJOS=1` los quita.
+#     - Huellas de 8 en 8 bytes.
+#     - Con la cola vacía se vuelve al principio. `PB_COLA_SIN_REINICIO=1` lo quita.
+def r55(s, a, b, nombre):
+    global ok55
+    if s.count(a) != 1:
+        print(f'AVISO: parche 55 no aplicado ({nombre}: {s.count(a)} coincidencias)'); ok55 = False; return s
+    return s.replace(a, b, 1)
+g55 = open(fg53, encoding='utf-8').read()
+if 'PB_SIN_SETS_FIJOS' not in g55:
+    ok55 = True
+    g55 = r55(g55, "static uint16_t vlay_id(const GpuVLayout *l) {\n    uint32_t h = 2166136261u;\n    const uint8_t *p = (const uint8_t *)l;\n    for (size_t i = 0; i < sizeof(*l); i++) h = (h ^ p[i]) * 16777619u;\n",
+r"""/* ANDROID p55: huella de 8 en 8 bytes */
+static uint64_t pb_h64(const void *q, size_t n) {
+    const uint8_t *p = (const uint8_t *)q;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    if (i < n) { uint64_t w = 0; memcpy(&w, p + i, n - i); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    return h;
+}
+static int g_tsp_sucio;   /* p55: conjuntos permanentes por vaciar (se destruyó una vista o se llenó) */
+static uint16_t vlay_id(const GpuVLayout *l) {
+    uint32_t h = (uint32_t)pb_h64(l, sizeof(*l));
+""", 'vlay')
+    g55 = r55(g55, "    const uint8_t *p = (const uint8_t *)k;\n    uint32_t h = 2166136261u;\n    for (size_t i = 0; i < sizeof(*k); i++) h = (h ^ p[i]) * 16777619u;\n    return h;\n",
+                   "    return (uint32_t)pb_h64(k, sizeof(*k));   /* p55 */\n", 'pipe_hash')
+    g55 = r55(g55, "static void dead_flush(void) {\n", "static void dead_flush(void) {\n    if (g_ndead) g_tsp_sucio = 1;   /* p55 */\n", 'dead')
+    g55 = r55(g55, "            uint32_t hh = 2166136261u;\n            const uint8_t *b = (const uint8_t *)tex[u];\n            for (size_t k = 0; k < sizeof(GpuTexture); k++) hh = (hh ^ b[k]) * 16777619u;\n",
+                   "            uint32_t hh = (uint32_t)pb_h64(tex[u], sizeof(GpuTexture));   /* p55 */\n", 'memo')
+    g55 = r55(g55, "static VkDescriptorSet texset_busca(const VkDescriptorImageInfo ii[16], uint32_t *hp, uint32_t *slot) {\n    uint32_t h = 2166136261u;\n    const uint8_t *b = (const uint8_t *)ii;\n    for (size_t i = 0; i < sizeof(VkDescriptorImageInfo) * 16; i++) h = (h ^ b[i]) * 16777619u;\n",
+r"""/* p55: conjuntos permanentes entre escenas (solo el hilo que graba los toca). */
+#define TSP_N   16384
+#define TSP_MAX 8192
+static struct { uint64_t h; uint32_t i; } g_tsp[TSP_N];   /* i = 1 + posición en g_tsp_d */
+static struct { VkDescriptorImageInfo ii[16]; VkDescriptorSet set; } *g_tsp_d;
+static VkDescriptorPool g_tsp_pool;
+static uint32_t g_tsp_n;
+unsigned long g_tsp_si, g_tsp_no, g_tsp_vac;
+/* Antes de grabar la escena (aún sin dibujos): con algo sucio, esperar las escenas en vuelo y empezar de cero. */
+static void tsp_inicio_escena(void) {
+    if (!g_tsp_sucio) return;
+    if (g_tsp_pool && g_tsp_n) {
+        ctx_complete_all();
+        vkResetDescriptorPool(g_dev, g_tsp_pool, 0);
+        memset(g_tsp, 0, sizeof(g_tsp)); g_tsp_n = 0; g_tsp_vac++;
+    }
+    g_tsp_sucio = 0;
+}
+static VkDescriptorSet tsp_busca(const VkDescriptorImageInfo ii[16]) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PB_SIN_SETS_FIJOS");
+        on = !(e && *e == '1');
+        if (on) {
+            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TSP_MAX * 16 };
+            VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            dp.maxSets = TSP_MAX; dp.poolSizeCount = 1; dp.pPoolSizes = &ps;
+            g_tsp_d = calloc(TSP_MAX, sizeof(*g_tsp_d));
+            if (!g_tsp_d || vkCreateDescriptorPool(g_dev, &dp, NULL, &g_tsp_pool) != VK_SUCCESS) { g_tsp_pool = VK_NULL_HANDLE; on = 0; }
+        }
+        printf("[sets] conjuntos de texturas permanentes: %s\n", on ? "sí" : "no");
+    }
+    if (!on || g_tsp_sucio) return VK_NULL_HANDLE;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[sets] reutilizados %lu, nuevos %lu, vaciados %lu, en uso %u\n", g_tsp_si, g_tsp_no, g_tsp_vac, g_tsp_n); }
+    uint64_t h = pb_h64(ii, sizeof(VkDescriptorImageInfo) * 16);
+    uint32_t s = (uint32_t)h & (TSP_N - 1);
+    for (; g_tsp[s].i; s = (s + 1) & (TSP_N - 1))   /* como mucho la mitad llena: siempre hay hueco */
+        if (g_tsp[s].h == h && !memcmp(g_tsp_d[g_tsp[s].i - 1].ii, ii, sizeof(g_tsp_d[0].ii))) { g_tsp_si++; return g_tsp_d[g_tsp[s].i - 1].set; }
+    if (g_tsp_n >= TSP_MAX) { g_tsp_sucio = 1; return VK_NULL_HANDLE; }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_tsp_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &g_dsl_tex_all;
+    VkDescriptorSet set;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &set) != VK_SUCCESS) { g_tsp_sucio = 1; return VK_NULL_HANDLE; }
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = set; w.descriptorCount = 16; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = ii;
+    vkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+    memcpy(g_tsp_d[g_tsp_n].ii, ii, sizeof(g_tsp_d[0].ii)); g_tsp_d[g_tsp_n].set = set;
+    g_tsp[s].h = h; g_tsp[s].i = ++g_tsp_n; g_tsp_no++;
+    return set;
+}
+static VkDescriptorSet texset_busca(const VkDescriptorImageInfo ii[16], uint32_t *hp, uint32_t *slot) {
+    uint32_t h = (uint32_t)pb_h64(ii, sizeof(VkDescriptorImageInfo) * 16);   /* p55 */
+""", 'texset')
+    g55 = r55(g55, "    sets[1] = igual ? prev_set : sin_cache ? VK_NULL_HANDLE : texset_busca(ii, &th, &tslot);\n",
+"""    sets[1] = igual ? prev_set : sin_cache ? VK_NULL_HANDLE : tsp_busca(ii);   /* p55: permanente; si no, el de la escena */
+    if (!sets[1] && !sin_cache) sets[1] = texset_busca(ii, &th, &tslot);
+""", 'uso')
+    g55 = r55(g55, "    if (g_ndead) { g_mot = 3; ctx_complete_all(); dead_flush(); }   /* imágenes viejas: que ninguna escena en vuelo las use */\n",
+"""    if (g_ndead) { g_mot = 3; ctx_complete_all(); dead_flush(); }   /* imágenes viejas: que ninguna escena en vuelo las use */
+    tsp_inicio_escena();   /* p55 */
+""", 'escena')
+    g55 = r55(g55, "static void vc_inicio_escena(void);\n", "static void vc_inicio_escena(void);\nstatic void tsp_inicio_escena(void);   /* p55 */\n", 'decl')
+    g55 = r55(g55, "    for (;;) {\n        size_t h = g_cq_head, t = g_cq_tail;\n        if (h >= t) {\n",
+"""    static int reinicia = -1;   /* p55: vacía (y el hilo GPU sin nada a medias): volver al principio, que está en caché */
+    if (reinicia < 0) { const char *e = getenv("PB_COLA_SIN_REINICIO"); reinicia = !(e && *e == '1'); }
+    if (reinicia && g_cq_head == g_cq_tail) g_cq_head = g_cq_tail = 0;
+    for (;;) {
+        size_t h = g_cq_head, t = g_cq_tail;
+        if (h >= t) {
+""", 'cola')
+    if ok55:
+        open(fg53, 'w', encoding='utf-8').write(g55); cambios += 1
+
+# 56. Dibujos seguidos con el mismo estado (2026-12-16; idea del proyecto mlb-15-recomp de PS3, que junta los dibujos
+#     seguidos). Medido: el 23-24 % de los dibujos repite estado, texturas, uniformes y flujos del anterior y solo cambia el
+#     trozo de índices. En vez del registro entero se encola uno corto (CQ_REPITE) y el hilo GPU solo enlaza vértices y
+#     dibuja. Se compara con el último registro de la cola, que sigue intacto mientras no se vuelva al principio.
+#     Necesita índices y vértices en caché (p21, p53). `PB_SIN_REPITE=1` lo quita.
+def r56(s, a, b, nombre):
+    global ok56
+    if s.count(a) != 1:
+        print(f'AVISO: parche 56 no aplicado ({nombre}: {s.count(a)} coincidencias)'); ok56 = False; return s
+    return s.replace(a, b, 1)
+g56 = open(fg53, encoding='utf-8').read()
+if 'CQ_REPITE' not in g56:
+    ok56 = True
+    g56 = r56(g56, "CQ_PRESENT = 7, CQ_WANTRAW = 8 };", "CQ_PRESENT = 7, CQ_WANTRAW = 8, CQ_REPITE = 9 };", 'enum')
+    g56 = r56(g56, "static uint8_t *g_cq;\n", """typedef struct {   /* p56: el dibujo anterior con otros índices */
+    uint32_t tipo, bytes, ni, ninst, nbind, ic_off, ic_t16; int32_t ic_vtx;
+    VkBuffer pbuf[GPU_VLAY_MAXB];
+    VkDeviceSize poff[GPU_VLAY_MAXB];
+    uint32_t bbytes[GPU_VLAY_MAXB], o_vb[GPU_VLAY_MAXB];   /* vértices que no están en la caché: detrás del registro */
+} CqRepite;
+static const CqDraw *g_cq_ult;   /* último registro CQ_CRUDO si nada se ha encolado detrás salvo repeticiones (hilo de dibujo) */
+unsigned long g_rep_si, g_rep_no, g_rep_mal, g_rep_por[4];
+static uint8_t *g_cq;
+""", 'tipos')
+    g56 = r56(g56, "static int g_ib_otro;   /*", "static int g_rep_ok;    /* p56: el último dibujo crudo se grabó entero (hilo GPU) */\nstatic int g_ib_otro;   /*", 'rep_ok')
+    g56 = r56(g56, "    g_vb_off = voff + vbytes;\n    g_ib_off += ibytes;\n    if (g_vb_off > g_vb_max)", "#ifdef __ANDROID__\n    g_rep_ok = lay != NULL;   /* p56 */\n#endif\n    g_vb_off = voff + vbytes;\n    g_ib_off += ibytes;\n    if (g_vb_off > g_vb_max)", 'ok fin')
+    g56 = r56(g56, "static void *cq_hilo(void *x) {\n", r"""static void cq_repite(const CqRepite *q) {
+    if (!g_rep_ok || !g_ok || !g_cur) { g_rep_mal++; return; }   /* el anterior no se dibujó: este tampoco podría */
+    VkBuffer bb[GPU_VLAY_MAXB]; VkDeviceSize bo[GPU_VLAY_MAXB];
+    uint32_t o = (g_vb_off + 15u) & ~15u;
+    for (uint32_t b = 0; b < q->nbind; b++) {
+        bb[b] = q->pbuf[b]; bo[b] = q->poff[b];
+        if (bb[b]) continue;
+        if (o + q->bbytes[b] > VB_SIZE) { g_drop_lleno++; g_drop_vb++; return; }
+        memcpy((uint8_t *)g_vb.ptr + o, (const uint8_t *)q + q->o_vb[b], q->bbytes[b]);
+        bb[b] = g_vb.buf; bo[b] = o; o += (q->bbytes[b] + 15u) & ~15u;
+        g_vb_off = o;
+    }
+    if (g_vb_off > g_vb_max) g_vb_max = g_vb_off;
+    vkCmdBindVertexBuffers(g_cmd, 0, q->nbind, bb, bo);
+    int quiere = q->ic_t16 ? 1 : 2;
+    if (g_ib_otro != quiere) {
+        vkCmdBindIndexBuffer(g_cmd, g_icb.buf, 0, q->ic_t16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        g_ib_otro = quiere;
+    }
+    vkCmdDrawIndexed(g_cmd, q->ni, q->ninst, q->ic_off / (q->ic_t16 ? 2u : 4u), q->ic_vtx, 0);
+    g_stat_draws++;
+    g_cur->ndraws++;
+}
+static void *cq_hilo(void *x) {
+""", 'ejecuta')
+    g56 = r56(g56, "        if (r->tipo == CQ_CRUDO || r->tipo == CQ_V3K) cq_ejecuta(r);\n", """        if (r->tipo == CQ_REPITE) cq_repite((const CqRepite *)r);
+        else if (r->tipo != CQ_SALTO) g_rep_ok = 0;
+        if (r->tipo == CQ_REPITE) {}
+        else if (r->tipo == CQ_CRUDO || r->tipo == CQ_V3K) cq_ejecuta(r);
+""", 'despacho')
+    g56 = r56(g56, "static void cq_vacia(void) {\n", "static void cq_vacia(void) {\n    if (!g_pb_soy_gpu) g_cq_ult = NULL;   /* p56 */\n", 'vacia')
+    g56 = r56(g56, "    if (reinicia && g_cq_head == g_cq_tail) g_cq_head = g_cq_tail = 0;\n", "    if (reinicia && g_cq_head == g_cq_tail) { g_cq_head = g_cq_tail = 0; g_cq_ult = NULL; }\n", 'reinicio')
+    g56 = r56(g56, "tipo = CQ_SALTO; g_cq_head = 0;", "tipo = CQ_SALTO; g_cq_head = 0; g_cq_ult = NULL;", 'salto')
+    g56 = r56(g56, "static void cq_publica(uint8_t *p, size_t R) {\n", "static void cq_publica(uint8_t *p, size_t R) {\n    if (*(const uint32_t *)p != CQ_REPITE) g_cq_ult = NULL;   /* p56 */\n", 'publica')
+    g56 = r56(g56, "    size_t R;\n    uint8_t *p = cq_nuevo(CQ_CRUDO,", r"""    /* p56: ¿igual que el anterior menos los índices? */
+    static int repite = -1;
+    if (repite < 0) { const char *e = getenv("PB_SIN_REPITE"); repite = !(e && *e == '1'); printf("[repite] %s\n", repite ? "sí" : "no"); }
+    { static unsigned long nn; if (++nn % 150000 == 0) printf("[repite] cortos %lu, enteros %lu (sin indices en cache %lu, primero %lu, otro estado %lu, otros datos %lu), perdidos %lu\n", g_rep_si, g_rep_no, g_rep_por[0], g_rep_por[1], g_rep_por[2], g_rep_por[3], g_rep_mal); }
+    const CqDraw *u = g_cq_ult;
+    int por = !ic ? 0 : !u ? 1 : 2;
+    if (repite && u && ic && u->vsm == vsm && u->fsm == fsm && u->nloc == nloc && u->vinfo_bytes == vinfo_bytes &&
+        u->finfo_bytes == finfo_bytes && u->vbytes_data == vbytes_data && u->fbytes_data == fbytes_data && vdata && fdata &&
+        !memcmp(&u->d, d, sizeof(*d)) && !memcmp(&u->lay, lay, sizeof(*lay)) && !memcmp(u->viewport, viewport, sizeof(u->viewport))) {
+        const uint8_t *ub = (const uint8_t *)u;
+        por = 3;
+        int igual = !memcmp(ub + u->o_vdata, vdata, vbytes_data) && !memcmp(ub + u->o_fdata, fdata, fbytes_data) &&
+                    !memcmp(ub + u->o_vinfo, vinfo, vinfo_bytes) && !memcmp(ub + u->o_finfo, finfo, finfo_bytes);
+        for (int k = 0; k < 16 && igual; k++) {
+            int hay = tex && tex[k];
+            if (hay != (int)(u->texmask >> k & 1) || (hay && memcmp(&u->tex[k], tex[k], sizeof(GpuTexture)))) igual = 0;
+        }
+        if (igual) {
+            size_t oq = CQ_AL(sizeof(CqRepite)), Rq = oq + extra;
+            CqRepite *q = (CqRepite *)cq_reserva(Rq);
+            q->tipo = CQ_REPITE; q->bytes = (uint32_t)Rq; q->ni = ni; q->ninst = ninst ? ninst : 1; q->nbind = lay->nbind;
+            q->ic_off = g_ic_sel.off; q->ic_t16 = g_ic_sel.t16; q->ic_vtx = g_ic_sel.vtx;
+            for (uint32_t b = 0; b < lay->nbind; b++) {
+                q->pbuf[b] = pb[b]; q->poff[b] = po[b]; q->bbytes[b] = bbytes[b]; q->o_vb[b] = 0;
+                if (!pb[b]) { q->o_vb[b] = (uint32_t)oq; memcpy((uint8_t *)q + oq, bdata[b], bbytes[b]); oq += CQ_AL(bbytes[b]); }
+            }
+            cq_publica((uint8_t *)q, Rq);
+            g_rep_si++;
+            return;
+        }
+    }
+    g_rep_no++; g_rep_por[por]++;
+    size_t R;
+    uint8_t *p = cq_nuevo(CQ_CRUDO,""", 'crudo')
+    g56 = r56(g56, "o += CQ_AL(bbytes[b]); }\n    }\n    cq_publica(p, R);\n", "o += CQ_AL(bbytes[b]); }\n    }\n    cq_publica(p, R);\n    g_cq_ult = (const CqDraw *)p;   /* p56 */\n", 'ult')
+    if ok56:
+        open(fg53, 'w', encoding='utf-8').write(g56); cambios += 1
+
+# 57. Las cachés de geometría se comprueban una vez por fotograma (2026-12-17). Con la regla anterior (estable tras 8
+#     comprobaciones iguales y después solo cada 8 fotogramas) un partido de 90 s dio 62 dibujos con índices viejos y 37 con
+#     vértices viejos: triángulos estirados y recuadros durante unos fotogramas. Ahora solo se ahorra la comprobación
+#     cuando el mismo trozo ya se comprobó en este fotograma (varios pases lo dibujan).
+c57 = 0
+for f57, viejo, nuevo in ((fg53, "e->gen == g_vc_gen && e->estable >= 8 && fr - e->chk < 8)", "e->gen == g_vc_gen && fr == e->chk)   /* p57 */"),
+                          (fg53, "e->gen == g_ic_gen && e->estable >= 8 && fr - e->chk < 8)", "e->gen == g_ic_gen && fr == e->chk)   /* p57 */"),
+                          (os.path.join(raiz, 'host', 'gxm.c'), "if (e->estable >= 8 && fr - e->chk < 8) { g_re_si++;", "if (fr == e->chk) { g_re_si++;   /* p57 */")):
+    s57 = open(f57, encoding='utf-8').read()
+    if viejo in s57:
+        open(f57, 'w', encoding='utf-8').write(s57.replace(viejo, nuevo, 1)); c57 += 1
+    elif '/* p57 */' not in s57:
+        print('AVISO: parche 57 no aplicado en', os.path.basename(f57))
+cambios += c57
+
 print(f'parches de Android: {cambios} cambios')

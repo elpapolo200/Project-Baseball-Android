@@ -314,6 +314,14 @@ static int opcion_android(const char *clave, const char *env, int def) {
     return (int)GetPrivateProfileIntA("android", clave, def, ini);
 }
 static int opcion_android_caps(void) { return opcion_android("salida_alto", "PB_SALIDA_ALTO", 0); }
+/* FPS objetivo en Android: 30 (lo de la Vita), 40 (pantalla a 120 Hz: 3 refrescos por fotograma) o 60
+ * (experimental). [android] fps o PB_FPS.
+ * Lo usan Swappy (intervalo), el limitador (launcher_android.c) y la medida [pantalla]. */
+int pb_fps_objetivo(void) {
+    static int f = 0;
+    if (!f) { int v = opcion_android("fps", "PB_FPS", 30); f = v >= 50 ? 60 : v >= 35 ? 40 : 30; }
+    return f;
+}
 static PFN_vkGetDeviceProcAddr g_vk_gdpa;
 static PFN_vkAcquireNextImageKHR g_vk_acq;
 static PFN_vkQueuePresentKHR g_vk_pres;
@@ -335,16 +343,16 @@ static VkResult VKAPI_CALL pb_pres(VkQueue q, const VkPresentInfoKHR *pi) {
          * Cada 5 s: "[pantalla] N fotos: 33 ms a, 50 ms b, >=66 ms c" (b y c = tirones visibles). */
         static double ult, t5; static unsigned n, h33, h50, h66;
         double t = ahora_s();
-        if (ult > 0) {
-            double ms = (t - ult) * 1000.0;
-            n++; if (ms < 41.7) h33++; else if (ms < 58.3) h50++; else h66++;
+        if (ult > 0) {   /* cubos relativos al periodo objetivo (33,3 ms a 30 FPS, 16,7 a 60) */
+            double ms = (t - ult) * 1000.0, per = 1000.0 / pb_fps_objetivo();
+            n++; if (ms < per * 1.25) h33++; else if (ms < per * 1.75) h50++; else h66++;
         }
         ult = t;
         if (t5 == 0) t5 = t;
         if (t - t5 >= 5.0 && n) {
             extern volatile double pb_psarc_ms, pb_psarc_max; extern volatile unsigned pb_psarc_n; extern volatile unsigned long long pb_psarc_bytes;
-            printf("[pantalla] %u fotos: 33 ms %u, 50 ms %u, >=66 ms %u (%.1f %% con tirón) | WAD: %u lecturas, %.1f MB, %.0f ms, peor %.1f ms\n",
-                   n, h33, h50, h66, 100.0 * (h50 + h66) / n, pb_psarc_n, pb_psarc_bytes / 1048576.0, pb_psarc_ms, pb_psarc_max);
+            printf("[pantalla] %u fotos (%d FPS): 1 periodo %u, 1,5 %u, >=2 %u (%.1f %% con tirón) | WAD: %u lecturas, %.1f MB, %.0f ms, peor %.1f ms\n",
+                   n, pb_fps_objetivo(), h33, h50, h66, 100.0 * (h50 + h66) / n, pb_psarc_n, pb_psarc_bytes / 1048576.0, pb_psarc_ms, pb_psarc_max);
             pb_psarc_ms = pb_psarc_max = 0; pb_psarc_n = 0; pb_psarc_bytes = 0;
             n = h33 = h50 = h66 = 0; t5 = t;
         }
@@ -535,15 +543,15 @@ static VkResult VKAPI_CALL pb_csc(VkDevice d, const VkSwapchainCreateInfoKHR *ci
         jobject act = (jobject)SDL_AndroidGetActivity();
         uint64_t refresco = 0;
         if (env && act && SwappyVk_initAndGetRefreshCycleDuration(env, act, g_sw_fis, d, *sc, &refresco)) {
-            SwappyVk_setSwapIntervalNS(d, *sc, 33333333ull);
-            SwappyVk_setAutoSwapInterval(false);   /* fijo a 30: sin bajar solo a 24/20 FPS */
+            SwappyVk_setSwapIntervalNS(d, *sc, 1000000000ull / (unsigned)pb_fps_objetivo());
+            SwappyVk_setAutoSwapInterval(false);   /* fijo: sin bajar solo a 24/20 FPS */
             SwappyVk_setAutoPipelineMode(false);
             g_swappy_ok = 1;
         }
         if (act && env) (*env)->DeleteLocalRef(env, act);
-        LOGI("swappy: %s (refresco %llu ns)", g_swappy_ok ? "activado a 30 FPS" : "no disponible", (unsigned long long)refresco);
+        LOGI("swappy: %s a %d FPS (refresco %llu ns)", g_swappy_ok ? "activado" : "no disponible", pb_fps_objetivo(), (unsigned long long)refresco);
         extern void arranque(const char *fmt, ...);
-        arranque("swappy: %s (refresco de la pantalla %.1f ms)", g_swappy_ok ? "activado a 30 FPS" : "no disponible", refresco / 1e6);
+        arranque("swappy: %s a %d FPS (refresco de la pantalla %.1f ms)", g_swappy_ok ? "activado" : "no disponible", pb_fps_objetivo(), refresco / 1e6);
     }
     return r;
 }
@@ -861,3 +869,4 @@ BOOL WritePrivateProfileStringA(LPCSTR sec, LPCSTR clave, LPCSTR valor, LPCSTR a
     pthread_mutex_unlock(&g_ini);
     return ok;
 }
+

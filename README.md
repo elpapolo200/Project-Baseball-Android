@@ -21,6 +21,10 @@ ProjectBaseball/
     eboot.bin      el eboot DESCIFRADO (Vita3K «Decrypt All SELF» / cache/decrypted_selfs)   (o un eboot.elf en claro)
 ```
 
+**¿Ya lo tienes en Vita3K?** La app busca MLB 15 instalado en Vita3K (`ux0/app/PCSA00511`) y su eboot descifrado
+(«Decrypt All SELF», en `cache/decrypted_selfs/PCSA00511/`) y los usa tal cual, sin copiar los 4 GB. Si Vita3K
+guarda sus datos en `Android/data`, Android no deja leerlos a otras apps: la pantalla de opciones explica cómo moverlos.
+
 **No hace falta PC.** La app hace el resto:
 - Si el `eboot.bin` está en `ProjectBaseball/` (o dentro de `PCSA00511/`), lo convierte sola a `eboot.elf`.
   Si está en otra carpeta, toca **«Elegir eboot.bin»** en la pantalla de opciones.
@@ -35,7 +39,8 @@ El resultado (`libjuego.so`) es el código del juego: se queda en tu teléfono, 
 1. Descarga `ProjectBaseball-vX.Y.Z.apk` de [Releases](https://github.com/elpapolo200/Project-Baseball-Android/releases) e instálala.
 2. Ábrela: pide el permiso **«Acceso a todos los archivos»** (para leer la carpeta `ProjectBaseball`).
 3. Copia la carpeta `ProjectBaseball` al teléfono. En la pantalla de opciones el recuadro debe salir en verde.
-4. Toca **JUGAR**. La primera vez se prepara el juego (unos minutos); después arranca directamente.
+4. Toca **JUGAR**. La primera vez se prepara el juego (unos minutos); después arranca directamente al menú
+   principal, sin logos ni «pulsa START». El juego va a **30 FPS fijos**.
 
 **Pantalla de opciones:** idioma (español / English), resolución interna (x1, x1,5, x2), brillo, nitidez, zoom,
 suavizado, sombras, público en las gradas (no / cartón / completo), botones en pantalla y multijugador.
@@ -54,7 +59,14 @@ Dos teléfonos en la misma wifi, cada uno con su juego y **la misma versión de 
 Usa el modo de conexión directa por IP que trae el propio juego. Todavía en pruebas: el partido puede cortarse
 o desincronizarse. Detalles técnicos en [docs/MULTIJUGADOR.md](docs/MULTIJUGADOR.md).
 
+## Novedades
+
+Las de cada versión están en [Releases](https://github.com/elpapolo200/Project-Baseball-Android/releases). Las
+mediciones de rendimiento, en [docs/PLAN_OPTIMIZACION.md](docs/PLAN_OPTIMIZACION.md).
+
 ## Si algo falla
+
+Si la app se cierra sola, al volver a abrirla enseña el último cierre para poder reportarlo.
 
 En `ProjectBaseball/datos/` quedan `arranque.txt` (qué encontró, GPU, FPS) y `log.txt` (registro completo).
 
@@ -84,6 +96,8 @@ Proyecto de aficionados sin relación con Sony Interactive Entertainment, San Di
 Native Android port of **MLB 15 The Show** (PS Vita), sibling of the PC port. **No game content is included**:
 you need your own copy (PCSA00511). Put a `ProjectBaseball` folder in internal storage with your decrypted
 `PCSA00511` folder and your decrypted `eboot.bin` (Vita3K "Decrypt All SELF"), or pick it with *Choose eboot.bin*.
+If MLB 15 is installed in Vita3K, the app finds it and uses it in place. The game boots straight to the main menu
+and runs at a fixed 30 FPS.
 No PC needed: the first time you tap PLAY the app translates *your* eboot for your phone with its built-in
 clang/lld (~25 min on a Galaxy S22, once). Install the APK from Releases, grant "All files access", and tap PLAY.
 The options screen has an English mode (Idioma / Language). LLVM (clang/lld): Apache 2.0 with LLVM exception.

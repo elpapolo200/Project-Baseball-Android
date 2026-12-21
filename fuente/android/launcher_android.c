@@ -55,11 +55,13 @@ int launcher_ini_int(const char *section, const char *key, int def) {
         int r = (int)GetPrivateProfileIntA("video", "resolucion", 1, g_ini);
         if (r >= 2) return 0;
     }
-    if (section && key && !strcmp(section, "video") && !strcmp(key, "fps_max")) {   /* siempre 30 FPS en Android (sin opción) */
+    if (section && key && !strcmp(section, "video") && !strcmp(key, "fps_max")) {   /* 30 FPS en Android; 60 experimental con [android] fps=60 */
         /* con vsync (FIFO, pantalla a 30 Hz) el ritmo lo da la pantalla: el limitador va a 32 solo como red */
         const char *e = getenv("PB_VSYNC");
         int vs = e && *e ? *e != '0' : (int)GetPrivateProfileIntA("android", "vsync", 1, g_ini);
-        return vs ? 32 : 30;
+        extern int pb_fps_objetivo(void);   /* 30 o 60 ([android] fps / PB_FPS, compat_win.c) */
+        int f = pb_fps_objetivo();
+        return vs ? f + 2 : f;
     }
     return (int)GetPrivateProfileIntA(section, key, def, g_ini);
 }

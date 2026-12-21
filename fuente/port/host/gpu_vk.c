@@ -88,6 +88,7 @@ static int pb_fb_solo_gpu(uint32_t a) {
 #endif
 #ifdef __ANDROID__
 static void vc_inicio_escena(void);
+static void tsp_inicio_escena(void);   /* p55 */
 static int pb_async_activo(void);
 #endif
 #include "input.h"
@@ -207,6 +208,12 @@ static int pb_fot_seguidos(Target *t) {
 }
 #endif
 
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p48 (datos v3k en UBO; PB_V3K_UBO=0 = SSBO como antes) */
+int pb_v3k_ubo(void) { static int u = -1; if (u < 0) { const char *e = getenv("PB_V3K_UBO"); u = e && *e ? *e != '0' : 0; } return u; }   /* p48: sin ganancia medida (2026-12-05): apagado por defecto */
+#define PB_SB_DYN (pb_v3k_ubo() ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC)
+#else
+#define PB_SB_DYN VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+#endif
 /* Escenas en vuelo (MLB15_ESCENAS_VUELO, 4 por defecto, máx. NCTX; 1 = esperar a la GPU en cada escena
  * como antes). Cada una tiene su cmd buffer, valla, vértices/índices/uniformes y descriptores:
  * gpu_scene_end envía y vuelve sin esperar; la copia de la superficie a la memoria guest se hace
@@ -266,10 +273,18 @@ static uint16_t g_vlay_hash[4096];
 static unsigned g_nvlays;
 static int g_vb_crudo;                      /* la escena tiene otros buffers en los bindings: reponer el 0 */
 static Buffer g_vdef;                       /* (0,0,0,1) para las locations sin atributo */
+/* ANDROID p55: huella de 8 en 8 bytes */
+static uint64_t pb_h64(const void *q, size_t n) {
+    const uint8_t *p = (const uint8_t *)q;
+    uint64_t h = 0x9E3779B97F4A7C15ull ^ n;
+    size_t i = 0;
+    for (; i + 8 <= n; i += 8) { uint64_t w; memcpy(&w, p + i, 8); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    if (i < n) { uint64_t w = 0; memcpy(&w, p + i, n - i); h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 32; }
+    return h;
+}
+static int g_tsp_sucio;   /* p55: conjuntos permanentes por vaciar (se destruyó una vista o se llenó) */
 static uint16_t vlay_id(const GpuVLayout *l) {
-    uint32_t h = 2166136261u;
-    const uint8_t *p = (const uint8_t *)l;
-    for (size_t i = 0; i < sizeof(*l); i++) h = (h ^ p[i]) * 16777619u;
+    uint32_t h = (uint32_t)pb_h64(l, sizeof(*l));
     for (uint32_t s = h & 4095;; s = (s + 1) & 4095) {
         if (!g_vlay_hash[s]) {
             if (g_nvlays >= MAX_VLAYS) return 0;
@@ -412,10 +427,7 @@ static uint32_t g_npipes;
 static uint32_t g_phash[PIPE_HASH];        /* índice + 1 en g_pipes (0 = libre) */
 
 static uint32_t pipe_hash(const PipeKey *k) {
-    const uint8_t *p = (const uint8_t *)k;
-    uint32_t h = 2166136261u;
-    for (size_t i = 0; i < sizeof(*k); i++) h = (h ^ p[i]) * 16777619u;
-    return h;
+    return (uint32_t)pb_h64(k, sizeof(*k));   /* p55 */
 }
 static Sampler g_samplers[MAX_SAMPLERS];
 static uint32_t g_nsamplers;
@@ -459,7 +471,19 @@ int gpu_vfmt_ok(uint8_t f, uint8_t c) {
     }
     return ok[f][c] == 1;
 }
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p53 (caché de índices) */
+static int g_rep_ok;    /* p56: el último dibujo crudo se grabó entero (hilo GPU) */
+static int g_ib_otro;   /* 0: g_ib enlazado; 1/2: la caché de índices (16/32 bits) */
+static void ib_normal(void) {
+    if (!g_ib_otro) return;
+    vkCmdBindIndexBuffer(g_cmd, g_ib.buf, 0, VK_INDEX_TYPE_UINT32);
+    g_ib_otro = 0;
+}
+#else
+#define ib_normal() ((void)0)
+#endif
 static void vb_normal(void) {   /* antes de un dibujo del camino viejo: binding 0 = g_vb desde 0 */
+    ib_normal();
     if (!g_vb_crudo) return;
     VkDeviceSize zero = 0;
     vkCmdBindVertexBuffers(g_cmd, 0, 1, &g_vb.buf, &zero);
@@ -778,6 +802,10 @@ static int init_vulkan(void) {
     VkPhysicalDeviceProperties props;
     vkGetPhysicalDeviceProperties(g_phys, &props);
     printf("[gpu] tarjeta: %s\n", props.deviceName);
+#ifdef __ANDROID__   /* p48 */
+    printf("[gpu] datos de los shaders v3k en %s (UBO máx %u B, UBO dinámicos por conjunto %u)\n", pb_v3k_ubo() ? "UBO" : "SSBO",
+           props.limits.maxUniformBufferRange, props.limits.maxDescriptorSetUniformBuffersDynamic);
+#endif
     if (env_cached("MLB15_VFMT_TRAZA")) {   /* formatos de vértice que la tarjeta lee directamente */
         static const struct { VkFormat f; const char *n; } fs[] = {
             { VK_FORMAT_R8G8B8_UNORM, "u8n x3" }, { VK_FORMAT_R8G8B8_SNORM, "s8n x3" }, { VK_FORMAT_R8G8B8_USCALED, "u8 x3" },
@@ -1006,7 +1034,7 @@ static int init_vulkan(void) {
         VkDescriptorSetLayoutBinding vb[4];
         for (uint32_t i = 0; i < 4; i++) {
             vb[i].binding = i;
-            vb[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+            vb[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : PB_SB_DYN;
             vb[i].descriptorCount = 1;
             vb[i].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
             vb[i].pImmutableSamplers = NULL;
@@ -1022,7 +1050,7 @@ static int init_vulkan(void) {
         VkPipelineLayoutCreateInfo l3 = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         l3.setLayoutCount = 4; l3.pSetLayouts = four;
         CHECK(vkCreatePipelineLayout(g_dev, &l3, NULL, &g_layout3));
-        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 32768 },
+        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { PB_SB_DYN, 32768 },
                                         { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 } };
         VkDescriptorPoolCreateInfo dp3 = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dp3.maxSets = 32768; dp3.poolSizeCount = 3; dp3.pPoolSizes = ps3;
@@ -1065,7 +1093,7 @@ static int init_vulkan(void) {
         if (!buffer_new(&g_ctx[k].up, UP_SIZE, VK_BUFFER_USAGE_TRANSFER_SRC_BIT)) return 0;
     }
     {
-        VkDescriptorPoolSize pd[2] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * NCTX }, { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 2 * NCTX } };
+        VkDescriptorPoolSize pd[2] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 2 * NCTX }, { PB_SB_DYN, 2 * NCTX } };
         VkDescriptorPoolCreateInfo dpc = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         dpc.maxSets = NCTX; dpc.poolSizeCount = 2; dpc.pPoolSizes = pd;
         CHECK(vkCreateDescriptorPool(g_dev, &dpc, NULL, &g_dpool_dyn));
@@ -1079,7 +1107,7 @@ static int init_vulkan(void) {
             for (int i = 0; i < 4; i++) {
                 memset(&w[i], 0, sizeof(w[i])); w[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
                 w[i].dstSet = g_ctx[k].dset0; w[i].dstBinding = (uint32_t)i; w[i].descriptorCount = 1;
-                w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+                w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : PB_SB_DYN;
                 w[i].pBufferInfo = &bi[i];
             }
             vkUpdateDescriptorSets(g_dev, 4, w, 0, NULL);
@@ -1690,6 +1718,7 @@ typedef struct { VkImage img; VkDeviceMemory mem; VkImageView view; } Dead;
 static Dead g_dead[256];
 static uint32_t g_ndead;
 static void dead_flush(void) {
+    if (g_ndead) g_tsp_sucio = 1;   /* p55 */
     for (uint32_t i = 0; i < g_ndead; i++) {
         vkDestroyImageView(g_dev, g_dead[i].view, NULL);
         vkDestroyImage(g_dev, g_dead[i].img, NULL);
@@ -2123,6 +2152,81 @@ static void dyn_estado(VkPipeline p, const GpuDraw *d) {
     g_dyn.st_ok = 1;
 }
 
+#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py p47 (PB_GPU_TIEMPOS=1: tiempo de GPU por escena) */
+static int pb_ts_on = -1;
+static VkQueryPool pb_ts_pool;
+static double pb_ts_ns;   /* ns por tic */
+static PFN_vkCmdWriteTimestamp pb_ts_wr;
+static PFN_vkCmdResetQueryPool pb_ts_rst;
+static PFN_vkGetQueryPoolResults pb_ts_get;
+static uint8_t pb_ts_ok[NCTX];
+static uint16_t pb_ts_w[NCTX], pb_ts_h[NCTX]; static uint8_t pb_ts_tf[NCTX], pb_ts_res[NCTX];
+static struct { uint16_t w, h; uint8_t tf, res; unsigned n; double ms; } pb_ts_tab[48];
+static double pb_ts_t0;
+static int pb_ts_activo(void) {
+    if (pb_ts_on >= 0) return pb_ts_on;
+    pb_ts_on = getenv("PB_GPU_TIEMPOS") ? 1 : 0;
+    if (!pb_ts_on) return 0;
+    PFN_vkCreateQueryPool cqp = (PFN_vkCreateQueryPool)vkGetDeviceProcAddr(g_dev, "vkCreateQueryPool");
+    pb_ts_wr = (PFN_vkCmdWriteTimestamp)vkGetDeviceProcAddr(g_dev, "vkCmdWriteTimestamp");
+    pb_ts_rst = (PFN_vkCmdResetQueryPool)vkGetDeviceProcAddr(g_dev, "vkCmdResetQueryPool");
+    pb_ts_get = (PFN_vkGetQueryPoolResults)vkGetDeviceProcAddr(g_dev, "vkGetQueryPoolResults");
+    VkPhysicalDeviceProperties pp; vkGetPhysicalDeviceProperties(g_phys, &pp);
+    pb_ts_ns = pp.limits.timestampPeriod;
+    VkQueryPoolCreateInfo qi = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+    qi.queryType = VK_QUERY_TYPE_TIMESTAMP; qi.queryCount = 2 * NCTX;
+    if (!cqp || !pb_ts_wr || !pb_ts_rst || !pb_ts_get || cqp(g_dev, &qi, NULL, &pb_ts_pool) != VK_SUCCESS) pb_ts_on = 0;
+    printf("[gputiempo] %s (%.2f ns por tic)\n", pb_ts_on ? "activado" : "no disponible", pb_ts_ns);
+    return pb_ts_on;
+}
+static void pb_ts_inicio(void) {
+    if (!pb_ts_activo()) return;
+    pb_ts_rst(g_cmd, pb_ts_pool, 2u * (uint32_t)g_ctx_i, 2);
+    pb_ts_wr(g_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pb_ts_pool, 2u * (uint32_t)g_ctx_i);
+}
+static void pb_ts_fin(Target *t) {
+    if (!pb_ts_activo()) return;
+    pb_ts_wr(g_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, pb_ts_pool, 2u * (uint32_t)g_ctx_i + 1);
+    pb_ts_ok[g_ctx_i] = 1; pb_ts_w[g_ctx_i] = (uint16_t)t->w; pb_ts_h[g_ctx_i] = (uint16_t)t->h;
+    pb_ts_tf[g_ctx_i] = (uint8_t)t->tf; pb_ts_res[g_ctx_i] = (uint8_t)(t->resident ? 1 : PB_FB_SOLO_GPU(t) ? 2 : 0);
+}
+static void pb_ts_lee(int k) {
+    if (pb_ts_on <= 0 || !pb_ts_ok[k]) return;
+    pb_ts_ok[k] = 0;
+    uint64_t v[2];
+    if (pb_ts_get(g_dev, pb_ts_pool, 2u * (uint32_t)k, 2, sizeof(v), v, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || v[1] < v[0]) return;
+    double ms = (double)(v[1] - v[0]) * pb_ts_ns / 1e6;
+    int i;
+    for (i = 0; i < 48 && pb_ts_tab[i].n; i++)
+        if (pb_ts_tab[i].w == pb_ts_w[k] && pb_ts_tab[i].h == pb_ts_h[k] && pb_ts_tab[i].tf == pb_ts_tf[k] && pb_ts_tab[i].res == pb_ts_res[k]) break;
+    if (i < 48) {
+        if (!pb_ts_tab[i].n) { pb_ts_tab[i].w = pb_ts_w[k]; pb_ts_tab[i].h = pb_ts_h[k]; pb_ts_tab[i].tf = pb_ts_tf[k]; pb_ts_tab[i].res = pb_ts_res[k]; }
+        pb_ts_tab[i].n++; pb_ts_tab[i].ms += ms;
+    }
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (pb_ts_t0 == 0) pb_ts_t0 = t;
+    if (t - pb_ts_t0 >= 5.0) {
+        double dt = t - pb_ts_t0, tot = 0;
+        for (i = 0; i < 48 && pb_ts_tab[i].n; i++) tot += pb_ts_tab[i].ms;
+        printf("[gputiempo] GPU en escenas %.0f ms/s:", tot / dt);
+        for (int pase = 0; pase < 48; pase++) {   /* de mayor a menor */
+            int m = -1;
+            for (i = 0; i < 48 && pb_ts_tab[i].n; i++) if (pb_ts_tab[i].ms >= 0 && (m < 0 || pb_ts_tab[i].ms > pb_ts_tab[m].ms)) m = i;
+            if (m < 0) break;
+            printf(" %ux%u/tf%u/%s %.0f/s %.1f ms/s;", pb_ts_tab[m].w, pb_ts_tab[m].h, pb_ts_tab[m].tf,
+                   pb_ts_tab[m].res == 1 ? "res" : pb_ts_tab[m].res == 2 ? "gpu" : "mem", pb_ts_tab[m].n / dt, pb_ts_tab[m].ms / dt);
+            pb_ts_tab[m].ms = -1;
+        }
+        printf("\n");
+        memset(pb_ts_tab, 0, sizeof(pb_ts_tab)); pb_ts_t0 = t;
+    }
+}
+#else
+#define pb_ts_inicio() ((void)0)
+#define pb_ts_fin(t) ((void)0)
+#define pb_ts_lee(k) ((void)0)
+#endif
 void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int load_ds, uint32_t gxm_format,
                      uint32_t surf_type, uint32_t rw, uint32_t rh) {
     if (!g_ok) return;
@@ -2134,6 +2238,7 @@ void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int
     int tf = tfmt_from_gxm(gxm_format);
     uint32_t bpp = g_tfmt_bpp[tf];
     if (g_ndead) { g_mot = 3; ctx_complete_all(); dead_flush(); }   /* imágenes viejas: que ninguna escena en vuelo las use */
+    tsp_inicio_escena();   /* p55 */
     Target *t = target_for(addr, w, h, tf);
     if (!t) { LeaveCriticalSection(&g_cs); return; }
     /* Su escena anterior sigue en vuelo (p. ej. el 3D y luego el marcador sobre el mismo búfer):
@@ -2200,6 +2305,7 @@ void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
     vkBeginCommandBuffer(g_cmd, &bi);
+    pb_ts_inicio();   /* ANDROID p47 */
     if (keep) {   /* conserva lo que dibujó la GPU */
         barrier(g_cmd, t->img, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
                 VK_ACCESS_SHADER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT,
@@ -2296,6 +2402,9 @@ void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int
     vkCmdBindVertexBuffers(g_cmd, 0, 1, &g_vb.buf, &zero);
     g_vb_crudo = 0;
     vkCmdBindIndexBuffer(g_cmd, g_ib.buf, 0, VK_INDEX_TYPE_UINT32);
+#ifdef __ANDROID__
+    g_ib_otro = 0;
+#endif
     /* el mutex queda tomado hasta gpu_scene_end: una escena a la vez */
 }
 
@@ -2499,9 +2608,7 @@ static void tex_infos(const GpuTexture *const tex[16], VkDescriptorImageInfo ii[
         uint32_t si;
         uint32_t mj = ~0u;
         if (!sin_memo && tex && tex[u] && tex[u]->data && tex[u]->width && tex[u]->height) {
-            uint32_t hh = 2166136261u;
-            const uint8_t *b = (const uint8_t *)tex[u];
-            for (size_t k = 0; k < sizeof(GpuTexture); k++) hh = (hh ^ b[k]) * 16777619u;
+            uint32_t hh = (uint32_t)pb_h64(tex[u], sizeof(GpuTexture));   /* p55 */
             mj = hh & (TEXMEMO_N - 1);
             if (g_texmemo[mj].esc == g_texset_esc && !memcmp(&g_texmemo[mj].t, tex[u], sizeof(GpuTexture))) {
                 ii[u].sampler = g_texmemo[mj].smp; ii[u].imageView = g_texmemo[mj].view;
@@ -2529,10 +2636,58 @@ static void tex_infos(const GpuTexture *const tex[16], VkDescriptorImageInfo ii[
 typedef struct { uint32_t h; VkDescriptorImageInfo ii[16]; VkDescriptorSet set; } TexSet;
 static TexSet g_texset[TEXSET_N];
 static uint32_t g_texset_gen[TEXSET_N];
+/* p55: conjuntos permanentes entre escenas (solo el hilo que graba los toca). */
+#define TSP_N   16384
+#define TSP_MAX 8192
+static struct { uint64_t h; uint32_t i; } g_tsp[TSP_N];   /* i = 1 + posición en g_tsp_d */
+static struct { VkDescriptorImageInfo ii[16]; VkDescriptorSet set; } *g_tsp_d;
+static VkDescriptorPool g_tsp_pool;
+static uint32_t g_tsp_n;
+unsigned long g_tsp_si, g_tsp_no, g_tsp_vac;
+/* Antes de grabar la escena (aún sin dibujos): con algo sucio, esperar las escenas en vuelo y empezar de cero. */
+static void tsp_inicio_escena(void) {
+    if (!g_tsp_sucio) return;
+    if (g_tsp_pool && g_tsp_n) {
+        ctx_complete_all();
+        vkResetDescriptorPool(g_dev, g_tsp_pool, 0);
+        memset(g_tsp, 0, sizeof(g_tsp)); g_tsp_n = 0; g_tsp_vac++;
+    }
+    g_tsp_sucio = 0;
+}
+static VkDescriptorSet tsp_busca(const VkDescriptorImageInfo ii[16]) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("PB_SIN_SETS_FIJOS");
+        on = !(e && *e == '1');
+        if (on) {
+            VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, TSP_MAX * 16 };
+            VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+            dp.maxSets = TSP_MAX; dp.poolSizeCount = 1; dp.pPoolSizes = &ps;
+            g_tsp_d = calloc(TSP_MAX, sizeof(*g_tsp_d));
+            if (!g_tsp_d || vkCreateDescriptorPool(g_dev, &dp, NULL, &g_tsp_pool) != VK_SUCCESS) { g_tsp_pool = VK_NULL_HANDLE; on = 0; }
+        }
+        printf("[sets] conjuntos de texturas permanentes: %s\n", on ? "sí" : "no");
+    }
+    if (!on || g_tsp_sucio) return VK_NULL_HANDLE;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[sets] reutilizados %lu, nuevos %lu, vaciados %lu, en uso %u\n", g_tsp_si, g_tsp_no, g_tsp_vac, g_tsp_n); }
+    uint64_t h = pb_h64(ii, sizeof(VkDescriptorImageInfo) * 16);
+    uint32_t s = (uint32_t)h & (TSP_N - 1);
+    for (; g_tsp[s].i; s = (s + 1) & (TSP_N - 1))   /* como mucho la mitad llena: siempre hay hueco */
+        if (g_tsp[s].h == h && !memcmp(g_tsp_d[g_tsp[s].i - 1].ii, ii, sizeof(g_tsp_d[0].ii))) { g_tsp_si++; return g_tsp_d[g_tsp[s].i - 1].set; }
+    if (g_tsp_n >= TSP_MAX) { g_tsp_sucio = 1; return VK_NULL_HANDLE; }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g_tsp_pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &g_dsl_tex_all;
+    VkDescriptorSet set;
+    if (vkAllocateDescriptorSets(g_dev, &ai, &set) != VK_SUCCESS) { g_tsp_sucio = 1; return VK_NULL_HANDLE; }
+    VkWriteDescriptorSet w = { VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET };
+    w.dstSet = set; w.descriptorCount = 16; w.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER; w.pImageInfo = ii;
+    vkUpdateDescriptorSets(g_dev, 1, &w, 0, NULL);
+    memcpy(g_tsp_d[g_tsp_n].ii, ii, sizeof(g_tsp_d[0].ii)); g_tsp_d[g_tsp_n].set = set;
+    g_tsp[s].h = h; g_tsp[s].i = ++g_tsp_n; g_tsp_no++;
+    return set;
+}
 static VkDescriptorSet texset_busca(const VkDescriptorImageInfo ii[16], uint32_t *hp, uint32_t *slot) {
-    uint32_t h = 2166136261u;
-    const uint8_t *b = (const uint8_t *)ii;
-    for (size_t i = 0; i < sizeof(VkDescriptorImageInfo) * 16; i++) h = (h ^ b[i]) * 16777619u;
+    uint32_t h = (uint32_t)pb_h64(ii, sizeof(VkDescriptorImageInfo) * 16);   /* p55 */
     *hp = h;
     for (uint32_t k = 0; k < 8; k++) {
         uint32_t j = (h + k) & (TEXSET_N - 1);
@@ -2572,8 +2727,16 @@ static Buffer g_vc;
 static uint32_t g_vc_off, g_vc_gen = 1;
 static int g_vc_lleno;
 /* Al empezar una escena (antes de ningún dibujo): si se llenó, esperar las escenas en vuelo y empezar de cero. */
-static void vc_inicio_escena(void) { if (g_vc_lleno) { ctx_complete_all(); g_vc_gen++; g_vc_off = 0; g_vc_lleno = 0; } }
+static uint32_t g_ic_off, g_ic_gen = 1;   /* p53: caché de índices */
+static int g_ic_lleno;
+static void vc_inicio_escena(void) {
+    if (g_vc_lleno || g_ic_lleno) ctx_complete_all();
+    if (g_vc_lleno) { g_vc_gen++; g_vc_off = 0; g_vc_lleno = 0; }
+    if (g_ic_lleno) { g_ic_gen++; g_ic_off = 0; g_ic_lleno = 0; }
+}
 static int g_vc_on = -1;
+uint32_t gpu_vc_gen(void) { return g_vc_gen; }   /* p54 */
+void gpu_vc_pide_vaciar(void) { g_vc_lleno = 1; }
 static VcEnt g_vce[VC_ENT];
 unsigned long g_vc_si, g_vc_no, g_vc_din;
 static uint32_t vc_hash(const uint8_t *p, uint32_t n) {
@@ -2616,7 +2779,7 @@ static int vc_busca(const uint8_t *p, uint32_t n, VkBuffer *buf, VkDeviceSize *o
         *buf = g_vc.buf; *off = e->off; return 1;
     }
     if (e->dinamico) { g_vc_din++; return 0; }
-    if (e->gen == g_vc_gen && e->estable >= 8 && fr - e->chk < 8) { g_vc_si++; *buf = g_vc.buf; *off = e->off; return 1; }
+    if (e->gen == g_vc_gen && fr == e->chk)   /* p57 */ { g_vc_si++; *buf = g_vc.buf; *off = e->off; return 1; }
     uint32_t x = vc_hash(p, n);
     e->chk = fr;
     if (x == e->hash && e->gen == g_vc_gen) { e->estable++; g_vc_si++; *buf = g_vc.buf; *off = e->off; return 1; }
@@ -2625,6 +2788,96 @@ static int vc_busca(const uint8_t *p, uint32_t n, VkBuffer *buf, VkDeviceSize *o
     g_vc_no++;
     *buf = g_vc.buf; *off = e->off; return 1;
 }
+/* p53: caché de índices. El hilo de dibujo la consulta (gpu_ic_busca) y escribe en ella; el hilo GPU solo enlaza. */
+#define IC_SIZE (16u << 20)
+#define IC_ENT  16384
+typedef struct { const uint8_t *p; uint32_t n, off, hash, estable, chk, gen, cambios, ni, lo, hi; uint8_t dinamico, clave; } IcEnt;
+static Buffer g_icb;
+static int g_ic_on = -1;
+static IcEnt g_ice[IC_ENT];
+unsigned long g_ic_si, g_ic_no, g_ic_din;
+static struct { uint32_t off, ni, t16, listo; int32_t vtx; } g_ic_sel;   /* lo último encontrado (hilo de dibujo) */
+static struct { int on; uint32_t off, t16; int32_t vtx; } g_ic_cur;      /* el dibujo que se envía ahora (draw_v3k_x) */
+/* Lista de triángulos con los valores originales (sin restar el mínimo) en la caché; también su mínimo/máximo. */
+static int ic_copia(IcEnt *e, const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype) {
+    uint32_t sz = u32 ? 4u : 2u;
+    uint32_t nt = ptype == 0 ? icount / 3 * 3 : icount >= 3 ? (icount - 2) * 3 : 0;
+    if (!nt) return 0;
+    uint32_t off = (g_ic_off + 15u) & ~15u;
+    if (off + nt * sz > IC_SIZE) { g_ic_lleno = 1; return 0; }   /* lleno: se vacía al empezar la escena siguiente */
+    uint8_t *dst = (uint8_t *)g_icb.ptr + off;
+    uint32_t lo = 0xFFFFFFFFu, hi = 0;
+    if (u32) {
+        for (uint32_t i = 0; i < icount; i++) { uint32_t x; memcpy(&x, ip + 4 * i, 4); if (x < lo) lo = x; if (x > hi) hi = x; }
+        uint32_t *d = (uint32_t *)dst, k = 0;
+        if (ptype == 0) memcpy(dst, ip, (size_t)nt * 4u);
+        else for (uint32_t i = 0; i + 2 < icount; i++) {
+            uint32_t a0, a1, a2;
+            if (ptype == 3) { memcpy(&a0, ip + 4 * i, 4); memcpy(&a1, ip + 4 * (i + 1), 4); if (i & 1) { uint32_t t = a0; a0 = a1; a1 = t; } }
+            else { memcpy(&a0, ip, 4); memcpy(&a1, ip + 4 * (i + 1), 4); }
+            memcpy(&a2, ip + 4 * (i + 2), 4);
+            d[k++] = a0; d[k++] = a1; d[k++] = a2;
+        }
+    } else {
+        const uint16_t *h = (const uint16_t *)ip;
+        for (uint32_t i = 0; i < icount; i++) { uint32_t x = h[i]; if (x < lo) lo = x; if (x > hi) hi = x; }
+        uint16_t *d = (uint16_t *)dst; uint32_t k = 0;
+        if (ptype == 0) memcpy(dst, ip, (size_t)nt * 2u);
+        else if (ptype == 3) for (uint32_t i = 0; i + 2 < icount; i++) {
+            uint16_t a0 = h[i], a1 = h[i + 1];
+            if (i & 1) { uint16_t t = a0; a0 = a1; a1 = t; }
+            d[k++] = a0; d[k++] = a1; d[k++] = h[i + 2];
+        } else for (uint32_t i = 1; i + 1 < icount; i++) { d[k++] = h[0]; d[k++] = h[i]; d[k++] = h[i + 1]; }
+    }
+    e->off = off; e->gen = g_ic_gen; e->ni = nt; e->lo = lo; e->hi = hi;
+    g_ic_off = off + nt * sz;
+    return 1;
+}
+int gpu_ic_busca(const uint8_t *ip, uint32_t icount, int u32, uint32_t ptype, uint32_t *lo, uint32_t *hi, uint32_t *ni) {
+    g_ic_sel.listo = 0;
+    if (g_ic_on < 0) {
+        const char *ev = getenv("PB_SIN_CACHE_INDICES");
+        g_ic_on = !(ev && *ev == '1') && buffer_new(&g_icb, IC_SIZE, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
+        printf("[icache] caché de índices: %s\n", g_ic_on ? "sí" : "no");
+    }
+    if (!g_ic_on || !g_ok || !ip || icount < 3) return 0;
+    { static unsigned long nn; if (++nn % 60000 == 0) printf("[icache] aciertos %lu, copias %lu, dinamicos %lu, usado %u KB\n", g_ic_si, g_ic_no, g_ic_din, g_ic_off >> 10); }
+    extern unsigned port_display_frames(void);
+    uint32_t fr = port_display_frames();
+    uint32_t n = icount * (u32 ? 4u : 2u);
+    uint8_t clave = (uint8_t)(ptype | (u32 ? 8u : 0u));
+    uint32_t h = (uint32_t)((((uintptr_t)ip >> 1) ^ n * 2654435761u) * 0x9E3779B1u) & (IC_ENT - 1);
+    IcEnt *e = NULL, *libre = NULL;
+    for (int k = 0; k < 8; k++) {
+        IcEnt *c = &g_ice[(h + (uint32_t)k) & (IC_ENT - 1)];
+        if (c->p == ip && c->n == n && c->clave == clave) { e = c; break; }
+        if (!c->p && !libre) libre = c;
+    }
+    if (!e) {
+        if (!libre) libre = &g_ice[h];   /* sustituir */
+        e = libre; memset(e, 0, sizeof(*e)); e->p = ip; e->n = n; e->clave = clave;
+        e->hash = vc_hash(ip, n); e->chk = fr;
+        if (!ic_copia(e, ip, icount, u32, ptype)) { e->p = NULL; return 0; }
+        g_ic_no++;
+        goto listo;
+    }
+    if (e->dinamico) { g_ic_din++; return 0; }
+    if (e->gen == g_ic_gen && fr == e->chk)   /* p57 */ { g_ic_si++; goto listo; }
+    {
+        uint32_t x = vc_hash(ip, n);
+        e->chk = fr;
+        if (x == e->hash && e->gen == g_ic_gen) { e->estable++; g_ic_si++; goto listo; }
+        if (x != e->hash) { e->hash = x; e->estable = 0; if (++e->cambios >= 3) { e->dinamico = 1; g_ic_din++; return 0; } }
+        if (!ic_copia(e, ip, icount, u32, ptype)) return 0;
+        g_ic_no++;
+    }
+listo:
+    *lo = e->lo; *hi = e->hi; *ni = e->ni;
+    g_ic_sel.off = e->off; g_ic_sel.ni = e->ni; g_ic_sel.t16 = !u32;
+    return 1;
+}
+/* El próximo gpu_draw_v3k_crudo usa lo encontrado con vertexOffset = vtx (-mínimo). */
+void gpu_ic_usar(int32_t vtx) { g_ic_sel.vtx = vtx; g_ic_sel.listo = 1; }
 #endif
 static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32_t uint_mask, const float *verts, uint32_t nv,
                        const uint32_t *idx, uint32_t ni, const void *vinfo, uint32_t vinfo_bytes, const void *finfo,
@@ -2636,6 +2889,9 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
     if (!nloc) nloc = 1;
     uint32_t stride = 16u * nloc;
     uint32_t vbytes = nv * stride, ibytes = ni * 4u;
+#ifdef __ANDROID__
+    if (g_ic_cur.on) ibytes = 0;   /* p53: los índices ya están en la caché */
+#endif
     uint16_t vlay = 0;
     if (lay) {   /* crudos: cada flujo alineado a 16 */
         vbytes = 0;
@@ -2701,7 +2957,8 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
     double e3 = prof_now(); g_envio_t[1] += e3 - e2;
     uint32_t th = 0, tslot = ~0u;
     VkDescriptorSet sets[2];
-    sets[1] = igual ? prev_set : sin_cache ? VK_NULL_HANDLE : texset_busca(ii, &th, &tslot);
+    sets[1] = igual ? prev_set : sin_cache ? VK_NULL_HANDLE : tsp_busca(ii);   /* p55: permanente; si no, el de la escena */
+    if (!sets[1] && !sin_cache) sets[1] = texset_busca(ii, &th, &tslot);
     VkDescriptorSetLayout lays[2] = { g_dsl_v3k, g_dsl_tex_all };
     int dyn = g_dset0 && vinfo_bytes <= DYN_UB_RANGE && finfo_bytes <= DYN_UB_RANGE && vbytes_data <= DYN_SB_RANGE &&
               fbytes_data <= DYN_SB_RANGE;
@@ -2746,6 +3003,9 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
     g_mb_cero = cero_d & 2; bi[1] = mb_put(finfo, finfo_bytes);
     g_mb_cero = cero_d & 4; bi[2] = mb_put(vdata, vbytes_data);
     g_mb_cero = cero_d & 8; bi[3] = mb_put(fdata, fbytes_data);
+#ifdef __ANDROID__   /* p48: un UBO no puede pasar de 64 KB */
+    if (pb_v3k_ubo()) { if (bi[2].range > 65536) bi[2].range = 65536; if (bi[3].range > 65536) bi[3].range = 65536; }
+#endif
     g_last_fdata_off = (uint32_t)bi[3].offset;
     g_mb_cero = 1;
     VkWriteDescriptorSet w[5];
@@ -2753,7 +3013,7 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
     uint32_t doffs[4] = { 0, 0, 0, 0 };
     for (int i = 0; i < 4; i++) {
         w[i].dstSet = sets[0]; w[i].dstBinding = (uint32_t)i; w[i].descriptorCount = 1;
-        w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC;
+        w[i].descriptorType = i < 2 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC : PB_SB_DYN;
         w[i].pBufferInfo = &bi[i];
         if (dyn) doffs[i] = (uint32_t)bi[i].offset;
     }
@@ -2779,7 +3039,7 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
         }
         bbufs[lay->nbind] = g_vdef.buf; boffs[lay->nbind] = 0;
     } else memcpy((uint8_t *)g_vb.ptr + voff, verts, vbytes);
-    memcpy((uint8_t *)g_ib.ptr + g_ib_off, idx, ibytes);
+    if (ibytes) memcpy((uint8_t *)g_ib.ptr + g_ib_off, idx, ibytes);
     double e7 = prof_now(); g_envio_t[5] += e7 - e6;
 
     const float rs = g_cur ? g_cur->pb_res2 * 0.5f : g_res2 * 0.5f;
@@ -2796,13 +3056,30 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
     if (lay) {
         vkCmdBindVertexBuffers(g_cmd, 0, lay->nbind + 1u, bbufs, boffs);
         g_vb_crudo = 1;
+#ifdef __ANDROID__
+        if (g_ic_cur.on) {   /* p53 */
+            int quiere = g_ic_cur.t16 ? 1 : 2;
+            if (g_ib_otro != quiere) {
+                vkCmdBindIndexBuffer(g_cmd, g_icb.buf, 0, g_ic_cur.t16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+                g_ib_otro = quiere;
+            }
+            vkCmdDrawIndexed(g_cmd, ni, ninst, g_ic_cur.off / (g_ic_cur.t16 ? 2u : 4u), g_ic_cur.vtx, 0);
+        } else {
+            ib_normal();
+            vkCmdDrawIndexed(g_cmd, ni, ninst, g_ib_off / 4u, 0, 0);
+        }
+#else
         vkCmdDrawIndexed(g_cmd, ni, ninst, g_ib_off / 4u, 0, 0);
+#endif
     } else {
         vb_normal();
         vkCmdDrawIndexed(g_cmd, ni, 1, g_ib_off / 4u, (int32_t)(voff / stride), 0);
     }
     g_envio_t[6] += prof_now() - e7;
     (void)full;   /* (antes se reponía el viewport completo tras cada draw: dyn_viewport lo hace si hace falta) */
+#ifdef __ANDROID__
+    g_rep_ok = lay != NULL;   /* p56 */
+#endif
     g_vb_off = voff + vbytes;
     g_ib_off += ibytes;
     if (g_vb_off > g_vb_max) g_vb_max = g_vb_off;
@@ -3210,6 +3487,7 @@ static void ctx_complete(GCtx *c) {
     g_prof_wait += prof_now() - w0;
     g_espera_mot[g_mot & 7] += prof_now() - w0;
     c->busy = 0;
+    pb_ts_lee((int)(c - g_ctx));   /* ANDROID p47 */
     Target *t = c->tgt;
     c->tgt = NULL;
     /* Si después se envió otra escena sobre la misma superficie, la copia la hará esa. */
@@ -3321,6 +3599,7 @@ void gpu_scene_end(void) {
         static uint32_t scene_stamp;
         t->stamp = ++scene_stamp;
     }
+    pb_ts_fin(t);   /* ANDROID p47 */
     vkEndCommandBuffer(g_cmd);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     VkCommandBuffer cbs[2];
@@ -3813,7 +4092,7 @@ void gpu_present(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride) {
 #undef gpu_sync_all_m
 #include <pthread.h>
 #define CQ_SIZE (48u << 20)
-enum { CQ_SALTO = 1, CQ_CRUDO = 2, CQ_V3K = 3, CQ_BEGIN = 4, CQ_END = 5, CQ_DEPTH = 6, CQ_PRESENT = 7, CQ_WANTRAW = 8 };
+enum { CQ_SALTO = 1, CQ_CRUDO = 2, CQ_V3K = 3, CQ_BEGIN = 4, CQ_END = 5, CQ_DEPTH = 6, CQ_PRESENT = 7, CQ_WANTRAW = 8, CQ_REPITE = 9 };
 typedef struct { uint32_t tipo, bytes; uint32_t a[9]; } CqSimple;
 static volatile unsigned g_cq_pres_enc, g_cq_pres_hecho;   /* presentaciones encoladas / hechas */
 typedef struct {
@@ -3830,7 +4109,16 @@ typedef struct {
     float viewport[4];
     uint32_t texmask;
     GpuTexture tex[16];
+    uint32_t ic_on, ic_off, ic_t16; int32_t ic_vtx;   /* p53 */
 } CqDraw;
+typedef struct {   /* p56: el dibujo anterior con otros índices */
+    uint32_t tipo, bytes, ni, ninst, nbind, ic_off, ic_t16; int32_t ic_vtx;
+    VkBuffer pbuf[GPU_VLAY_MAXB];
+    VkDeviceSize poff[GPU_VLAY_MAXB];
+    uint32_t bbytes[GPU_VLAY_MAXB], o_vb[GPU_VLAY_MAXB];   /* vértices que no están en la caché: detrás del registro */
+} CqRepite;
+static const CqDraw *g_cq_ult;   /* último registro CQ_CRUDO si nada se ha encolado detrás salvo repeticiones (hilo de dibujo) */
+unsigned long g_rep_si, g_rep_no, g_rep_mal, g_rep_por[4];
 static uint8_t *g_cq;
 static size_t g_cq_head, g_cq_tail;
 static pthread_mutex_t g_cq_mx = PTHREAD_MUTEX_INITIALIZER;
@@ -3849,17 +4137,42 @@ static void cq_ejecuta(CqDraw *r) {
             bd[b] = r->pbuf[b] ? NULL : base + r->o_vb[b];
         }
         g_pre_activo = 1;
+        g_ic_cur.on = (int)r->ic_on; g_ic_cur.off = r->ic_off; g_ic_cur.t16 = r->ic_t16; g_ic_cur.vtx = r->ic_vtx;
         gpu_draw_v3k_crudo_impl(&r->d, r->vsm, r->fsm, r->nloc, &r->lay, bd, r->bbytes, r->ninst, r->nv,
                                 (const uint32_t *)(base + r->o_idx), r->ni, base + r->o_vinfo, r->vinfo_bytes,
                                 base + r->o_finfo, r->finfo_bytes, base + r->o_vdata, r->vbytes_data,
                                 base + r->o_fdata, r->fbytes_data, r->viewport, tp);
         g_pre_activo = 0;
+        g_ic_cur.on = 0;
     } else if (r->tipo == CQ_V3K) {
         gpu_draw_v3k_impl(&r->d, r->vsm, r->fsm, r->nloc, r->uint_mask, (const float *)(base + r->o_verts), r->nv,
                           (const uint32_t *)(base + r->o_idx), r->ni, base + r->o_vinfo, r->vinfo_bytes,
                           base + r->o_finfo, r->finfo_bytes, base + r->o_vdata, r->vbytes_data,
                           base + r->o_fdata, r->fbytes_data, r->viewport, tp);
     }
+}
+static void cq_repite(const CqRepite *q) {
+    if (!g_rep_ok || !g_ok || !g_cur) { g_rep_mal++; return; }   /* el anterior no se dibujó: este tampoco podría */
+    VkBuffer bb[GPU_VLAY_MAXB]; VkDeviceSize bo[GPU_VLAY_MAXB];
+    uint32_t o = (g_vb_off + 15u) & ~15u;
+    for (uint32_t b = 0; b < q->nbind; b++) {
+        bb[b] = q->pbuf[b]; bo[b] = q->poff[b];
+        if (bb[b]) continue;
+        if (o + q->bbytes[b] > VB_SIZE) { g_drop_lleno++; g_drop_vb++; return; }
+        memcpy((uint8_t *)g_vb.ptr + o, (const uint8_t *)q + q->o_vb[b], q->bbytes[b]);
+        bb[b] = g_vb.buf; bo[b] = o; o += (q->bbytes[b] + 15u) & ~15u;
+        g_vb_off = o;
+    }
+    if (g_vb_off > g_vb_max) g_vb_max = g_vb_off;
+    vkCmdBindVertexBuffers(g_cmd, 0, q->nbind, bb, bo);
+    int quiere = q->ic_t16 ? 1 : 2;
+    if (g_ib_otro != quiere) {
+        vkCmdBindIndexBuffer(g_cmd, g_icb.buf, 0, q->ic_t16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32);
+        g_ib_otro = quiere;
+    }
+    vkCmdDrawIndexed(g_cmd, q->ni, q->ninst, q->ic_off / (q->ic_t16 ? 2u : 4u), q->ic_vtx, 0);
+    g_stat_draws++;
+    g_cur->ndraws++;
 }
 static void *cq_hilo(void *x) {
     (void)x;
@@ -3877,7 +4190,10 @@ static void *cq_hilo(void *x) {
         pthread_mutex_unlock(&g_cq_mx);
         CqDraw *r = (CqDraw *)(g_cq + t);
         size_t sig = r->tipo == CQ_SALTO ? 0 : t + r->bytes;
-        if (r->tipo == CQ_CRUDO || r->tipo == CQ_V3K) cq_ejecuta(r);
+        if (r->tipo == CQ_REPITE) cq_repite((const CqRepite *)r);
+        else if (r->tipo != CQ_SALTO) g_rep_ok = 0;
+        if (r->tipo == CQ_REPITE) {}
+        else if (r->tipo == CQ_CRUDO || r->tipo == CQ_V3K) cq_ejecuta(r);
         else if (r->tipo != CQ_SALTO) {
             const CqSimple *q = (const CqSimple *)r;
             switch (q->tipo) {
@@ -3911,6 +4227,7 @@ static int cq_activo(void) {
 }
 double g_cq_espera_s;   /* tiempo que el hilo de dibujo espera a la cola (trazador de fotogramas) */
 static void cq_vacia(void) {
+    if (!g_pb_soy_gpu) g_cq_ult = NULL;   /* p56 */
     if (g_cq_on <= 0 || g_pb_soy_gpu) return;   /* en el propio hilo GPU: nunca esperarse a sí mismo */
     if (g_cq_head == g_cq_tail) return;
     LARGE_INTEGER qa, qb, qf; QueryPerformanceCounter(&qa);
@@ -3923,16 +4240,20 @@ static void cq_vacia(void) {
 /* Reserva R bytes contiguos en la cola (espera si está llena). */
 static uint8_t *cq_reserva(size_t R) {
     pthread_mutex_lock(&g_cq_mx);
+    static int reinicia = -1;   /* p55: vacía (y el hilo GPU sin nada a medias): volver al principio, que está en caché */
+    if (reinicia < 0) { const char *e = getenv("PB_COLA_SIN_REINICIO"); reinicia = !(e && *e == '1'); }
+    if (reinicia && g_cq_head == g_cq_tail) { g_cq_head = g_cq_tail = 0; g_cq_ult = NULL; }
     for (;;) {
         size_t h = g_cq_head, t = g_cq_tail;
         if (h >= t) {
             if (CQ_SIZE - h >= R + 64) { pthread_mutex_unlock(&g_cq_mx); return g_cq + h; }
-            if (t > R) { ((CqDraw *)(g_cq + h))->tipo = CQ_SALTO; g_cq_head = 0; if (g_cq_w_espera) pthread_cond_signal(&g_cq_cw); continue; }
+            if (t > R) { ((CqDraw *)(g_cq + h))->tipo = CQ_SALTO; g_cq_head = 0; g_cq_ult = NULL; if (g_cq_w_espera) pthread_cond_signal(&g_cq_cw); continue; }
         } else if (t - h > R + 64) { pthread_mutex_unlock(&g_cq_mx); return g_cq + h; }
         g_cq_p_espera = 1; g_cq_esperas++; pthread_cond_wait(&g_cq_cp, &g_cq_mx); g_cq_p_espera = 0;
     }
 }
 static void cq_publica(uint8_t *p, size_t R) {
+    if (*(const uint32_t *)p != CQ_REPITE) g_cq_ult = NULL;   /* p56 */
     pthread_mutex_lock(&g_cq_mx);
     g_cq_head = (size_t)(p - g_cq) + R;
     g_cq_dibujos++;
@@ -3995,7 +4316,7 @@ void gpu_scene_begin(uint32_t color_addr, uint32_t width, uint32_t height, uint3
         cq_vacia(); gpu_scene_begin_impl(color_addr, width, height, stride, load_ds, gxm_format, surf_type, rw, rh);
         return;
     }
-    if (g_vc_lleno) {   /* caché de vértices llena: vaciar con todo parado */
+    if (g_vc_lleno || g_ic_lleno) {   /* caché de vértices o de índices llena: vaciar con todo parado */
         cq_vacia();
         EnterCriticalSection(&g_cs); vc_inicio_escena(); LeaveCriticalSection(&g_cs);
     }
@@ -4074,10 +4395,14 @@ void gpu_draw_v3k_crudo(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, const
                         uint32_t nv, const uint32_t *idx, uint32_t ni, const void *vinfo, uint32_t vinfo_bytes,
                         const void *finfo, uint32_t finfo_bytes, const void *vdata, uint32_t vbytes_data,
                         const void *fdata, uint32_t fbytes_data, const float viewport[4], const GpuTexture *const tex[16]) {
+    int ic = (int)g_ic_sel.listo;   /* p53: índices en la caché (gpu_ic_usar justo antes) */
+    g_ic_sel.listo = 0;
     if (g_pb_soy_gpu || !cq_activo() || !g_ok || !(pb_async_activo() ? g_pb_en_escena : g_cur != NULL) || !lay) {
         cq_vacia();
+        if (ic) { g_ic_cur.on = 1; g_ic_cur.off = g_ic_sel.off; g_ic_cur.t16 = g_ic_sel.t16; g_ic_cur.vtx = g_ic_sel.vtx; }
         gpu_draw_v3k_crudo_impl(d, vsm, fsm, nloc, lay, bdata, bbytes, ninst, nv, idx, ni, vinfo, vinfo_bytes, finfo,
                                 finfo_bytes, vdata, vbytes_data, fdata, fbytes_data, viewport, tex);
+        g_ic_cur.on = 0;
         return;
     }
     /* vértices: la caché (en este hilo); lo que no está en caché se copia a la cola */
@@ -4087,16 +4412,50 @@ void gpu_draw_v3k_crudo(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, const
         if (b >= lay->nbind) continue;
         if (!vc_busca(bdata[b], bbytes[b], &pb[b], &po[b])) { pb[b] = VK_NULL_HANDLE; extra += CQ_AL(bbytes[b]); }
     }
+    /* p56: ¿igual que el anterior menos los índices? */
+    static int repite = -1;
+    if (repite < 0) { const char *e = getenv("PB_SIN_REPITE"); repite = !(e && *e == '1'); printf("[repite] %s\n", repite ? "sí" : "no"); }
+    { static unsigned long nn; if (++nn % 150000 == 0) printf("[repite] cortos %lu, enteros %lu (sin indices en cache %lu, primero %lu, otro estado %lu, otros datos %lu), perdidos %lu\n", g_rep_si, g_rep_no, g_rep_por[0], g_rep_por[1], g_rep_por[2], g_rep_por[3], g_rep_mal); }
+    const CqDraw *u = g_cq_ult;
+    int por = !ic ? 0 : !u ? 1 : 2;
+    if (repite && u && ic && u->vsm == vsm && u->fsm == fsm && u->nloc == nloc && u->vinfo_bytes == vinfo_bytes &&
+        u->finfo_bytes == finfo_bytes && u->vbytes_data == vbytes_data && u->fbytes_data == fbytes_data && vdata && fdata &&
+        !memcmp(&u->d, d, sizeof(*d)) && !memcmp(&u->lay, lay, sizeof(*lay)) && !memcmp(u->viewport, viewport, sizeof(u->viewport))) {
+        const uint8_t *ub = (const uint8_t *)u;
+        por = 3;
+        int igual = !memcmp(ub + u->o_vdata, vdata, vbytes_data) && !memcmp(ub + u->o_fdata, fdata, fbytes_data) &&
+                    !memcmp(ub + u->o_vinfo, vinfo, vinfo_bytes) && !memcmp(ub + u->o_finfo, finfo, finfo_bytes);
+        for (int k = 0; k < 16 && igual; k++) {
+            int hay = tex && tex[k];
+            if (hay != (int)(u->texmask >> k & 1) || (hay && memcmp(&u->tex[k], tex[k], sizeof(GpuTexture)))) igual = 0;
+        }
+        if (igual) {
+            size_t oq = CQ_AL(sizeof(CqRepite)), Rq = oq + extra;
+            CqRepite *q = (CqRepite *)cq_reserva(Rq);
+            q->tipo = CQ_REPITE; q->bytes = (uint32_t)Rq; q->ni = ni; q->ninst = ninst ? ninst : 1; q->nbind = lay->nbind;
+            q->ic_off = g_ic_sel.off; q->ic_t16 = g_ic_sel.t16; q->ic_vtx = g_ic_sel.vtx;
+            for (uint32_t b = 0; b < lay->nbind; b++) {
+                q->pbuf[b] = pb[b]; q->poff[b] = po[b]; q->bbytes[b] = bbytes[b]; q->o_vb[b] = 0;
+                if (!pb[b]) { q->o_vb[b] = (uint32_t)oq; memcpy((uint8_t *)q + oq, bdata[b], bbytes[b]); oq += CQ_AL(bbytes[b]); }
+            }
+            cq_publica((uint8_t *)q, Rq);
+            g_rep_si++;
+            return;
+        }
+    }
+    g_rep_no++; g_rep_por[por]++;
     size_t R;
-    uint8_t *p = cq_nuevo(CQ_CRUDO, d, vsm, fsm, nloc, idx, ni, vinfo, vinfo_bytes, finfo, finfo_bytes, vdata, vbytes_data,
+    uint8_t *p = cq_nuevo(CQ_CRUDO, d, vsm, fsm, nloc, idx, ic ? 0u : ni, vinfo, vinfo_bytes, finfo, finfo_bytes, vdata, vbytes_data,
                           fdata, fbytes_data, viewport, tex, extra, &R);
     CqDraw *r = (CqDraw *)p;
     r->lay = *lay; r->ninst = ninst; r->nv = nv;
+    r->ni = ni; r->ic_on = (uint32_t)ic; r->ic_off = g_ic_sel.off; r->ic_t16 = g_ic_sel.t16; r->ic_vtx = g_ic_sel.vtx;
     size_t o = r->o_verts;
     for (uint32_t b = 0; b < GPU_VLAY_MAXB; b++) {
         r->pbuf[b] = pb[b]; r->poff[b] = po[b]; r->bbytes[b] = b < lay->nbind ? bbytes[b] : 0; r->o_vb[b] = 0;
         if (b < lay->nbind && !pb[b]) { r->o_vb[b] = (uint32_t)o; memcpy(p + o, bdata[b], bbytes[b]); o += CQ_AL(bbytes[b]); }
     }
     cq_publica(p, R);
+    g_cq_ult = (const CqDraw *)p;   /* p56 */
 }
 #endif

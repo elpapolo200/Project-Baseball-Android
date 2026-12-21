@@ -69,7 +69,13 @@
 
          An example Java class can be found in README-android.md
     -->
-    <application android:label="@string/app_name"
+    <!-- para saber si Vita3K está instalado (detección automática del juego) -->
+    <queries>
+        <package android:name="org.vita3k.emulator" />
+    </queries>
+
+    <application android:name="org.libsdl.app.App"
+        android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher"
         android:allowBackup="true"
         android:theme="@style/AppTheme"
