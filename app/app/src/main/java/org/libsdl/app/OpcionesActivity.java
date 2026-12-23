@@ -76,6 +76,7 @@ public class OpcionesActivity extends Activity {
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().getDecorView().setBackgroundColor(FONDO);
         try { en = ingles(new Ini()); Fallos.avisar(this, en); } catch (Throwable e) { }   /* último cierre anormal, si lo hubo */
+        Actualizacion.mirar(this, en);   /* ¿hay versión nueva en GitHub? */
     }
 
     @Override
@@ -83,6 +84,7 @@ public class OpcionesActivity extends Activity {
         super.onResume();
         Vita3K.olvidar();   /* al volver (p. ej. de Vita3K tras «Decrypt All SELF») se busca otra vez */
         construir();   /* al volver de dar el permiso se relee todo */
+        Actualizacion.alVolver(this);
     }
 
     private boolean permiso() {
@@ -120,7 +122,7 @@ public class OpcionesActivity extends Activity {
         res = clamp(ini.getInt("video", "resolucion", 1), 1, 2);
         /* segmento: 0 = x1, 1 = x1,5 ([video] media=1), 2 = x2 */
         res = res >= 2 ? 2 : (ini.getInt("video", "media", 0) != 0 ? 1 : 0);
-        fps = 30;   /* [video] fps_max: el ritmo real lo da [android] fps */
+        fps = ini.getInt("android", "fps", 30) >= 50 ? 60 : 30;
         verFps = ini.getInt("video", "mostrar_fps", 0) != 0;
         verTemp = ini.getInt("video", "mostrar_temp", 1) != 0;
         brillo = clamp(ini.getInt("video", "brillo", 85), 50, 120);
@@ -146,7 +148,7 @@ public class OpcionesActivity extends Activity {
         cab.setOrientation(LinearLayout.HORIZONTAL); cab.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout tit = new LinearLayout(this); tit.setOrientation(LinearLayout.VERTICAL);
         tit.addView(texto("Project Baseball", 26, TEXTO, true));
-        tit.addView(texto(t("port nativo de MLB 15 The Show · opciones", "native port of MLB 15 The Show · options"), 13, GRIS, false));
+        tit.addView(texto(t("port nativo de MLB 15 The Show · opciones", "native port of MLB 15 The Show · options") + " · v" + Actualizacion.instalada(this), 13, GRIS, false));
         cab.addView(tit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
         jugar = new Button(this);
         jugar.setText(t("JUGAR", "PLAY")); jugar.setTextSize(18); jugar.setTypeface(Typeface.DEFAULT_BOLD); jugar.setTextColor(Color.WHITE);
@@ -196,6 +198,8 @@ public class OpcionesActivity extends Activity {
         c1.addView(gr);
         c1.addView(segmento(t("Resolución interna", "Internal resolution"), new String[] { "x1", "x1,5", "x2" }, res, i -> res = i,
                             t("x1 = como la Vita (recomendado). x1,5 = algo más nítido y calienta un poco más. x2 = lo más nítido, pero la GPU trabaja el doble y calienta más.", "x1 = like the Vita (recommended). x1.5 = a bit sharper, slightly warmer. x2 = sharpest, but the GPU works twice as hard and gets hotter.")));
+        c1.addView(segmento(t("Fotogramas por segundo", "Frames per second"), new String[] { "30", t("Máximos (hasta 60)", "Maximum (up to 60)") }, fps == 60 ? 1 : 0, i -> fps = i == 1 ? 60 : 30,
+                            t("30 = como la Vita, más fresco y con más batería. Máximos = todos los que dé el teléfono; suben y bajan según el calor. Calienta y gasta más. Mejor con x1 y sin suavizado.", "30 = like the Vita, cooler and longer battery. Maximum = as many as the phone can give; it goes up and down with heat. Runs hotter and uses more battery. Best with x1 and no edge smoothing.")));
         c1.addView(deslizador(t("Brillo", "Brightness"), 50, 120, brillo, "%", v -> brillo = v));
         c1.addView(deslizador(t("Nitidez", "Sharpness"), 0, 100, nitidez, "%", v -> nitidez = v));
         c1.addView(deslizador(t("Ampliar imagen (recorta arriba y abajo)", "Zoom image (crops top and bottom)"), 100, 125, zoom, "%", v -> zoom = v));
@@ -423,7 +427,7 @@ public class OpcionesActivity extends Activity {
         ini.setInt("video", "resolucion", res == 2 ? 2 : 1);
         ini.setInt("video", "media", res == 1 ? 1 : 0);
         ini.setInt("video", "fps_max", fps);
-        ini.setInt("android", "fps", 30);   /* siempre 30 como la Vita: 40 FPS quitado el 2026-12-06 (CPU a 77 °C) */
+        ini.setInt("android", "fps", fps);   /* 30, o 60 = máximos (libres hasta 60). 40 fijos quitado el 2026-12-06 */
         ini.setInt("video", "mostrar_fps", verFps ? 1 : 0);
         ini.setInt("video", "mostrar_temp", verTemp ? 1 : 0);
         ini.setInt("android", "arranque_rapido", 1);   // siempre directo al menú (sin opción en pantalla)

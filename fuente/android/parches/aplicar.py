@@ -2753,4 +2753,199 @@ for f57, viejo, nuevo in ((fg53, "e->gen == g_vc_gen && e->estable >= 8 && fr - 
         print('AVISO: parche 57 no aplicado en', os.path.basename(f57))
 cambios += c57
 
+# 58. Menos trabajo de GPU al terminar el fotograma (2026-12-22), para pasar de 30 FPS con la GPU a 285 MHz.
+#     a) El escalado se dibuja en la propia imagen de la ventana (antes: textura intermedia y copia entera), con el shader de
+#        5 lecturas (android/shaders/pp_escala5.frag); sin FXAA su pase no se hace. PB_PP_DIRECTO=0 deja el camino anterior.
+#     b) La segunda escena del fotograma sobre la misma superficie, si no dibuja nada, no se envía. PB_ESCENA_VACIA=1 la envía.
+#     c) PB_GPU_TIEMPOS también mide el pase final. 
+#     d) Profundidad D24S8 en vez de D32S8: mapa de sombras ~75 -> ~56 ms/s, misma imagen. PB_DS24=0 la deja como antes.
+g58 = open(fg53, encoding='utf-8').read()
+if '/* p58' not in g58:
+    ok58 = True
+    def r58(s, a, b, nombre):
+        global ok58
+        if s.count(a) != 1:
+            print(f'AVISO: parche 58 no aplicado ({nombre}: {s.count(a)} coincidencias)'); ok58 = False; return s
+        return s.replace(a, b, 1)
+    g58 = r58(g58, '#include "pp_escala_frag.h"\n', '#include "pp_escala_frag.h"\n#ifdef __ANDROID__\n#include "pp_escala5_frag.h"   /* p58 */\n#include "pp_fxaa_m_frag.h"\n#endif\n', 'include')
+    g58 = r58(g58, 'VK_FORMAT_D16_UNORM_S8_UINT };\n', 'VK_FORMAT_D16_UNORM_S8_UINT };\n#ifdef __ANDROID__   /* p58 */\n    { const char *e = getenv("PB_DS24"); if (!(e && *e == \'0\')) { cand[0] = VK_FORMAT_D24_UNORM_S8_UINT; cand[1] = VK_FORMAT_D32_SFLOAT_S8_UINT; } }\n#endif\n', 'ds24')
+    # tiempos del pase final
+    g58 = r58(g58, 'qi.queryCount = 2 * NCTX;', 'qi.queryCount = 2 * NCTX + 2;', 'consultas')
+    g58 = r58(g58, '#else\n#define pb_ts_inicio() ((void)0)\n', """static int pb_ts_pok;
+static void pb_ts_pres(VkCommandBuffer cb, int fin) {   /* p58: pase final */
+    if (!pb_ts_activo()) return;
+    if (!fin) pb_ts_rst(cb, pb_ts_pool, 2u * NCTX, 2);
+    pb_ts_wr(cb, fin ? VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT : VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, pb_ts_pool, 2u * NCTX + (fin ? 1u : 0u));
+    if (fin) pb_ts_pok = 1;
+}
+static void pb_ts_pres_lee(void) {
+    static double t0, ms; static unsigned n;
+    if (pb_ts_on <= 0 || !pb_ts_pok) return;
+    pb_ts_pok = 0;
+    uint64_t v[2];
+    if (pb_ts_get(g_dev, pb_ts_pool, 2u * NCTX, 2, sizeof(v), v, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS || v[1] < v[0]) return;
+    ms += (double)(v[1] - v[0]) * pb_ts_ns / 1e6; n++;
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    double t = ts.tv_sec + ts.tv_nsec * 1e-9;
+    if (t0 == 0) t0 = t;
+    if (t - t0 >= 5.0) { printf("[gputiempo-final] pase final %.0f/s %.1f ms/s (%.2f ms cada uno)\\n", n / (t - t0), ms / (t - t0), ms / n); t0 = t; ms = 0; n = 0; }
+}
+#else
+#define pb_ts_pres(cb, fin) ((void)0)
+#define pb_ts_pres_lee() ((void)0)
+#define pb_ts_inicio() ((void)0)
+""", 'tiempos')
+    # escalado directo a la ventana
+    g58 = r58(g58, 'static int pp_prepare(VkImageView src,', """#ifdef __ANDROID__   /* p58: escalado directo a la imagen de la ventana */
+static VkRenderPass g_ppd_pass; static VkPipeline g_ppd_pipe, g_ppd_fxaa; static VkFormat g_ppd_fmt;
+static VkImageView g_ppd_view[8]; static VkFramebuffer g_ppd_fb[8];
+static uint32_t g_ppd_sw, g_ppd_sh; static int g_ppd_mal;
+static void ppd_libera(void) {   /* antes de destruir la swapchain (con la GPU parada) */
+    for (int i = 0; i < 8; i++) {
+        if (g_ppd_fb[i]) { vkDestroyFramebuffer(g_dev, g_ppd_fb[i], NULL); g_ppd_fb[i] = VK_NULL_HANDLE; }
+        if (g_ppd_view[i]) { vkDestroyImageView(g_dev, g_ppd_view[i], NULL); g_ppd_view[i] = VK_NULL_HANDLE; }
+    }
+}
+static int ppd_crea(uint32_t idx) {
+    if (!g_ppd_pass) {
+        VkAttachmentDescription att = { 0 };
+        att.format = g_ppd_fmt; att.samples = VK_SAMPLE_COUNT_1_BIT;
+        att.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR; att.storeOp = VK_ATTACHMENT_STORE_OP_STORE;   /* franjas negras */
+        att.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE; att.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+        att.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED; att.finalLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;   /* para el rótulo */
+        VkAttachmentReference ref = { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL };
+        VkSubpassDescription sub = { 0 };
+        sub.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS; sub.colorAttachmentCount = 1; sub.pColorAttachments = &ref;
+        VkSubpassDependency dep[2]; memset(dep, 0, sizeof(dep));
+        dep[0].srcSubpass = VK_SUBPASS_EXTERNAL; dep[0].srcStageMask = dep[0].dstStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep[0].dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep[1].dstSubpass = VK_SUBPASS_EXTERNAL; dep[1].srcStageMask = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+        dep[1].dstStageMask = VK_PIPELINE_STAGE_TRANSFER_BIT; dep[1].srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+        dep[1].dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        VkRenderPassCreateInfo rpi = { VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO };
+        rpi.attachmentCount = 1; rpi.pAttachments = &att; rpi.subpassCount = 1; rpi.pSubpasses = &sub;
+        rpi.dependencyCount = 2; rpi.pDependencies = dep;
+        if (vkCreateRenderPass(g_dev, &rpi, NULL, &g_ppd_pass) != VK_SUCCESS) { g_ppd_pass = VK_NULL_HANDLE; return 0; }
+        VkShaderModule vs, fs;
+        VkShaderModuleCreateInfo smi = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+        smi.codeSize = sizeof(spv_pp_vert); smi.pCode = spv_pp_vert;
+        if (vkCreateShaderModule(g_dev, &smi, NULL, &vs) != VK_SUCCESS) return 0;
+        smi.codeSize = sizeof(spv_pp_escala5_frag); smi.pCode = spv_pp_escala5_frag;
+        if (vkCreateShaderModule(g_dev, &smi, NULL, &fs) != VK_SUCCESS) return 0;
+        VkRenderPass antes = g_pp_pass; g_pp_pass = g_ppd_pass;
+        int ok = pp_pipeline(vs, fs, &g_ppd_pipe);
+        g_pp_pass = antes;
+        if (!ok) { g_ppd_pipe = VK_NULL_HANDLE; return 0; }
+        smi.codeSize = sizeof(spv_pp_fxaa_m_frag); smi.pCode = spv_pp_fxaa_m_frag;
+        if (vkCreateShaderModule(g_dev, &smi, NULL, &fs) != VK_SUCCESS || !pp_pipeline(vs, fs, &g_ppd_fxaa)) g_ppd_fxaa = g_pp_pipe_fxaa;
+    }
+    if (!g_ppd_pipe) return 0;
+    if (!g_ppd_fb[idx]) {
+        VkImageViewCreateInfo vi = { VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO };
+        vi.image = g_swap_img[idx]; vi.viewType = VK_IMAGE_VIEW_TYPE_2D; vi.format = g_ppd_fmt;
+        vi.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vi.subresourceRange.levelCount = 1; vi.subresourceRange.layerCount = 1;
+        if (!g_ppd_view[idx] && vkCreateImageView(g_dev, &vi, NULL, &g_ppd_view[idx]) != VK_SUCCESS) { g_ppd_view[idx] = VK_NULL_HANDLE; return 0; }
+        VkFramebufferCreateInfo fi = { VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO };
+        fi.renderPass = g_ppd_pass; fi.attachmentCount = 1; fi.pAttachments = &g_ppd_view[idx];
+        fi.width = g_swap_ext.width; fi.height = g_swap_ext.height; fi.layers = 1;
+        if (vkCreateFramebuffer(g_dev, &fi, NULL, &g_ppd_fb[idx]) != VK_SUCCESS) { g_ppd_fb[idx] = VK_NULL_HANDLE; return 0; }
+    }
+    return 1;
+}
+/* 1 = el pase final irá directo a la imagen idx de la ventana */
+static int ppd_prepara(VkImageView src, uint32_t sw, uint32_t sh, uint32_t idx) {
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("PB_PP_DIRECTO"); on = !(e && *e == '0'); printf("[gpu] escalado directo a la ventana: %s\\n", on ? "sí" : "no"); }
+    if (!on || g_ppd_mal || idx >= 8 || !src || !pp_on()) return 0;
+    if (!ppd_crea(idx)) { g_ppd_mal = 1; printf("[gpu] escalado directo: no disponible, camino anterior\\n"); return 0; }
+    if (g_pp_fxaa != 0.0f && !pp_img(&g_pp_mid, sw, sh)) return 0;
+    pp_bind(g_pp_set_src, src);
+    if (g_pp_fxaa != 0.0f && g_pp_mid_bound != g_pp_mid.view) { pp_bind(g_pp_set_mid, g_pp_mid.view); g_pp_mid_bound = g_pp_mid.view; }
+    g_ppd_sw = sw; g_ppd_sh = sh;
+    return 1;
+}
+#endif
+static int pp_prepare(VkImageView src,""", 'directo')
+    g58 = r58(g58, '/* MLB15_VOLCAR_POST=n: cada n escenas de pantalla pasa el pase final y lo guarda (sin ventana). */', """#ifdef __ANDROID__   /* p58 */
+static void ppd_record(VkCommandBuffer cb, uint32_t idx, int32_t x, int32_t y, uint32_t dw, uint32_t dh) {
+    float sw = (float)g_ppd_sw, sh = (float)g_ppd_sh;
+    float pc[8] = { 1.0f / sw, 1.0f / sh, sw, sh, g_pp_fxaa, g_pp_sharp, (float)dw / sw, 0 };
+    { static int bic = -1; if (bic < 0) { const char *e = getenv("PB_BICUBICO"); bic = e && *e == '1'; }
+      if (!bic && pc[6] > 1.0f && pc[6] < 1.5f) pc[6] = 1.0f; }
+    VkDescriptorSet set = g_pp_set_src;
+    if (g_pp_fxaa != 0.0f) { pp_pass(cb, &g_pp_mid, g_ppd_fxaa, g_pp_set_src, pc); set = g_pp_set_mid; }
+    VkClearValue cv; memset(&cv, 0, sizeof(cv)); cv.color.float32[3] = 1.0f;
+    VkRenderPassBeginInfo rb = { VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO };
+    rb.renderPass = g_ppd_pass; rb.framebuffer = g_ppd_fb[idx]; rb.renderArea.extent = g_swap_ext;
+    rb.clearValueCount = 1; rb.pClearValues = &cv;
+    vkCmdBeginRenderPass(cb, &rb, VK_SUBPASS_CONTENTS_INLINE);
+    vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_ppd_pipe);
+    vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_pp_layout, 0, 1, &set, 0, NULL);
+    VkViewport vp = { (float)x, (float)y, (float)dw, (float)dh, 0, 1 };
+    int32_t x0 = x < 0 ? 0 : x, y0 = y < 0 ? 0 : y, x1 = x + (int32_t)dw, y1 = y + (int32_t)dh;
+    if (x1 > (int32_t)g_swap_ext.width) x1 = (int32_t)g_swap_ext.width;
+    if (y1 > (int32_t)g_swap_ext.height) y1 = (int32_t)g_swap_ext.height;
+    VkRect2D sc = { { x0, y0 }, { (uint32_t)(x1 - x0), (uint32_t)(y1 - y0) } };
+    vkCmdSetViewport(cb, 0, 1, &vp);
+    vkCmdSetScissor(cb, 0, 1, &sc);
+    vkCmdPushConstants(cb, g_pp_layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 32, pc);
+    vkCmdDraw(cb, 3, 1, 0, 0);
+    vkCmdEndRenderPass(cb);
+}
+#endif
+/* MLB15_VOLCAR_POST=n: cada n escenas de pantalla pasa el pase final y lo guarda (sin ventana). */""", 'grabar')
+    g58 = r58(g58, '    if (g_swap) vkDestroySwapchainKHR(g_dev, g_swap, NULL);\n    g_swap = sw;\n', '#ifdef __ANDROID__\n    ppd_libera(); g_ppd_fmt = fmt.format;   /* p58 */\n#endif\n    if (g_swap) vkDestroySwapchainKHR(g_dev, g_swap, NULL);\n    g_swap = sw;\n', 'swapchain')
+    g58 = r58(g58, '    if (g_swap) { vkDestroySwapchainKHR(g_dev, g_swap, NULL); g_swap = VK_NULL_HANDLE; }\n', '    ppd_libera();   /* p58 */\n    if (g_swap) { vkDestroySwapchainKHR(g_dev, g_swap, NULL); g_swap = VK_NULL_HANDLE; }\n', 'superficie')
+    g58 = r58(g58, '    int post = dw && dh && pp_prepare(pview, pw, ph, dw, dh);\n', """    int directo = 0;
+#ifdef __ANDROID__
+    directo = dw && dh && ppd_prepara(pview, pw, ph, idx);   /* p58 */
+    pb_ts_pres_lee();
+#endif
+    int post = directo || (dw && dh && pp_prepare(pview, pw, ph, dw, dh));
+""", 'preparar')
+    g58 = r58(g58, "    if (post) pp_record(cb);   /* g_pp_out: ya al tamaño de destino */\n    barrier(cb, g_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED,", """#ifdef __ANDROID__   /* p58 */
+    pb_ts_pres(cb, 0);
+    if (directo) ppd_record(cb, idx, ox - rx, oy - ry, dw, dh);
+#endif
+    if (!directo) {
+    if (post) pp_record(cb);   /* g_pp_out: ya al tamaño de destino */
+    barrier(cb, g_swap_img[idx], VK_IMAGE_LAYOUT_UNDEFINED,""", 'pres1')
+    g58 = r58(g58, "                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);\n    osd_record(cb, g_swap_img[idx]);\n", "                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);\n    }\n    osd_record(cb, g_swap_img[idx]);\n", 'pres2')
+    g58 = r58(g58, "            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);\n    vkEndCommandBuffer(cb);\n\n    VkPipelineStageFlags wait = VK_PIPELINE_STAGE_TRANSFER_BIT;\n", "            VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);\n    pb_ts_pres(cb, 1);\n    vkEndCommandBuffer(cb);\n\n    VkPipelineStageFlags wait = directo ? VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT : VK_PIPELINE_STAGE_TRANSFER_BIT;\n", 'pres3')
+    # escena vacía repetida
+    g58 = r58(g58, "static void cq_vacia(void) {\n", "static void beg_publica(void);   /* p58 */\nstatic void cq_vacia(void) {\n    beg_publica();\n", 'vacia1')
+    g58 = r58(g58, "static uint8_t *cq_reserva(size_t R) {\n", "static uint8_t *cq_reserva(size_t R) {\n    beg_publica();   /* p58 */\n", 'vacia2')
+    g58 = r58(g58, "void gpu_scene_depth(uint32_t a) {\n    if (cq_activo()", """/* p58: el comienzo de escena se guarda hasta que haya algo que enviar; si la escena termina sin nada y ya hubo otra con
+ * dibujos en la misma superficie este fotograma (el marcador, cuando no toca), no se envía. */
+static uint32_t g_beg_a[9], g_beg_vis[16][4]; static int g_beg_pend, g_beg_nvis; static pthread_t g_beg_th; static unsigned g_beg_fot, g_beg_quitadas;
+static void beg_publica(void) {
+    if (!g_beg_pend || !pthread_equal(g_beg_th, pthread_self())) return;
+    g_beg_pend = 0;
+    cq_simple(CQ_BEGIN, g_beg_a, 9);
+}
+void gpu_scene_depth(uint32_t a) {
+    if (cq_activo()""", 'vacia3')
+    g58 = r58(g58, "    cq_simple(CQ_BEGIN, a, 9);\n}\nvoid gpu_scene_end(void) {\n    if (cq_activo() && pb_async_activo()) { g_pb_en_escena = 0; cq_simple(CQ_END, NULL, 0); return; }\n", """    static int enviar = -1; if (enviar < 0) { const char *e = getenv("PB_ESCENA_VACIA"); enviar = e && *e == '1'; }
+    memcpy(g_beg_a, a, sizeof(a)); g_beg_th = pthread_self(); g_beg_pend = 1;
+    if (g_beg_fot != g_cq_pres_enc) { g_beg_fot = g_cq_pres_enc; g_beg_nvis = 0; }
+    uint32_t clave[4] = { color_addr, width, height, gxm_format };
+    int visto = 0;   /* superficies con dibujos en este fotograma */
+    for (int i = 0; i < g_beg_nvis; i++) if (!memcmp(g_beg_vis[i], clave, sizeof(clave))) visto = 1;
+    if (enviar || !visto) beg_publica();
+}
+void gpu_scene_end(void) {
+    if (cq_activo() && pb_async_activo()) {
+        g_pb_en_escena = 0;
+        if (g_beg_pend) {   /* p58: vacía */
+            g_beg_pend = 0;
+            if (++g_beg_quitadas == 1 || g_beg_quitadas % 5000 == 0) printf("[escenas] vacías repetidas sin enviar: %u (%ux%u)\\n", g_beg_quitadas, g_beg_a[1], g_beg_a[2]);
+            return;
+        }
+        if (g_beg_nvis < 16) { uint32_t *v = g_beg_vis[g_beg_nvis++]; v[0] = g_beg_a[0]; v[1] = g_beg_a[1]; v[2] = g_beg_a[2]; v[3] = g_beg_a[5]; }
+        cq_simple(CQ_END, NULL, 0); return;
+    }
+""", 'vacia4')
+    if ok58:
+        open(fg53, 'w', encoding='utf-8').write(g58); cambios += 1
+
 print(f'parches de Android: {cambios} cambios')

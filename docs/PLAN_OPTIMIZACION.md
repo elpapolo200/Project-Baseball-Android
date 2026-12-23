@@ -307,3 +307,68 @@ corriente de carga).
   línea, animación nativa) son ~0,03-0,05 núcleos cada una. El usuario descarta bajar la calidad de imagen
   automáticamente con el calor.
 - 2026-12-20: el usuario confirma jugando que el parche 57 quitó los fallos de imagen. Nada pendiente.
+
+## 60 FPS reales: evaluación (2026-12-22)
+
+Reabierto a petición del usuario. Banco: `fuente/medir60.py` (S22 Ultra cargando por USB, ficheros `pruebas/g60_*.txt`). Una
+pasada por variante y no todas empezaron con la GPU igual de libre: las diferencias pequeñas no son concluyentes.
+
+| Prueba (60 s de partido salvo la última) | FPS medio | FPS mín. | Muestras con GPU recortada | Piel al final |
+|---|---|---|---|---|
+| v0.2.0, x1,5 + FXAA (`s60a`) | 57,4 | 48,5 | 40 % | 41,4 °C |
+| sin modo sostenido (`s60c_sost0`) | 53,7 | 48,0 | 67 % | 41,7 °C |
+| x1 + FXAA (`s60c_x1`) | 55,7 | 51,3 | 67 % | 41,5 °C |
+| x1 sin FXAA (`s60c_x1nofx`) | 59,6 | 58,1 | 25 % | 41,9 °C |
+| sin marca de juego, x1,5 + FXAA (`s60d_nojuego`) | 52,1 | 41,1 | 67 % | 41,7 °C |
+| **x1 sin FXAA, 7 minutos (`s60d_largo`)** | **56,3** | **49,7** | 44 % | **44,0 °C** |
+
+- **60 fijos no se sostienen hoy**, ni a x1 sin FXAA: aguanta ~1 minuto a 58-60 y luego oscila entre 50 y 60.
+- El freno es el recorte de reloj del teléfono (GPU a 285 de 818 MHz, A710 1555, X2 1843, y más bajo con la piel a 43 °C).
+  Quitar el modo sostenido o la marca de juego (GOS) no lo evitó: no hay indicio de que sean la causa.
+- Presupuesto aproximado (MHz x ocupación): a 285 MHz caben 4,75 M de ciclos por fotograma a 60. Gasto: ~5,7 M a x1,5 + FXAA
+  y ~4,6 M a x1 sin FXAA. Con margen hay que bajar a ~4,0 M: ~13 % menos que x1 sin FXAA o ~30 % menos que lo actual.
+- Sin probar: aligerar el estadio (lo que más pesa), medir y recortar el pase final (con FXAA apagado sigue haciendo la primera
+  pasada), objetivo de ADPF para 60 (sigue en 25 ms), sin cargar por USB, restricción de potencia KGSL, controlador Turnip.
+  Las dos últimas no quitan calor.
+
+### Parche 58: FPS máximos y menos GPU en el pase final (2026-12-22)
+
+El usuario cambia el objetivo: FPS lo más altos posible, no hace falta que sean fijos, siempre por encima de 30.
+
+- **Opción nueva** «Fotogramas por segundo: 30 / Máximos (hasta 60)» en la pantalla de opciones (`[android] fps=60`). Por defecto 30.
+- **Escalado directo a la ventana**: sin textura intermedia ni copia; Catmull-Rom de 5 lecturas y colores en media precisión; sin
+  FXAA su pase no se hace. Pase final a x1,5 + FXAA: ~2,4 -> ~1,8 ms. `PB_PP_DIRECTO=0` = camino anterior.
+- **Profundidad D24S8** en vez de D32S8: mapa de sombras ~75 -> ~56 ms/s. `PB_DS24=0` = anterior.
+- **Escena repetida vacía** (720x408, 0 dibujos) sin enviar. Ahorro de GPU inapreciable.
+- A/B corto a x1,5 + FXAA (45 s, una pasada): 5,77 -> 5,2-5,3 M de ciclos por fotograma (~9 %).
+
+| Prueba larga con el parche 58 | FPS medio | Lo normal en caliente | Mínimo (5 s) | Piel al final |
+|---|---|---|---|---|
+| x1,5 + FXAA, 5 min | 52,5 | 45-58 | 35 (un solo tramo, el último; el resto >= 44) | 44,2 °C |
+| x1 sin FXAA, 7 min | 53,2 | 44-60 | 43 | 45,9 °C (batería 42,2) |
+
+- **En partidos largos el parche 58 no demuestra más FPS**: a x1 sin FXAA antes dio 56,3. No son comparables del todo (esta segunda
+  prueba salió con la batería a 37,5 °C en vez de 36,3), pero manda el calor, no el pase final.
+- **Descartado, medido**: pantalla a 120 Hz (54 FPS, más recorte; una pasada). Shaders limpios (`fuente/limpia_spv.py`: lecturas
+  alineadas, índices constantes, sin pares pack/unpack F16; 333 000 -> 106 000 instrucciones en 190 shaders): escena principal
+  8,0-8,4 ms, igual que antes. El compilador del Adreno ya lo quitaba.
+- Cuidado con `medir60.py`: dos pruebas solapadas guardan como «original» el ini de la otra (dejó hz=120). No encolarlas a ciegas.
+
+### Estadio ligero: probado y descartado (2026-12-22)
+
+Regla acordada con el usuario: si no baja un 20 % el trabajo de la GPU sin verse feo, se descarta y se cierra el rendimiento.
+Prueba a x1,5 + FXAA, un partido (AT&T Park, vista de bateo), alternando la variante en cada fotograma (el calor afecta a todas por
+igual), 17 tramos de 5 s. Tamaño = caja de la pieza proyectada en pantalla, piezas con `Lightmap0`.
+
+| Variante | Dibujos quitados | Índices quitados | Escena principal |
+|---|---|---|---|
+| normal | 0 de 755 | 0 de 147 000 | 8,3-8,9 ms (lo habitual) |
+| sin piezas < 2 % del alto | 11 | 186 | -0,4 % (ruido) |
+| < 4 % | 36 | 1 338 | -1 % |
+| < 8 % | 94 | 3 810 | -4 % |
+| sin estadio (tope) | 755 | 147 072 | -27 % |
+
+- Casi todo el peso está en piezas grandes, que no se pueden quitar sin dejar huecos. En el total de la GPU por fotograma
+  (escenas + pase final) son ~3 % con < 8 % y ~19-20 % quitando el estadio ENTERO.
+- El ~40 % de diciembre (11,5 -> 6,8 ms) era de la escena principal, no del total, y comparando partidos distintos.
+- Código de la prueba: `fuente/android/prueba_estadio_ligero.py` (no está en la app). **Rendimiento cerrado.**

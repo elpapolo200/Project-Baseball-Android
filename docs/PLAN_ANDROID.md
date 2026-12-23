@@ -687,3 +687,18 @@ launcher de PC.
 - **Decisión del usuario: 40 FPS quitado** (2026-12-06). Fuera el selector del menú; `guardar()` escribe siempre
   `[android] fps=30` (también al pulsar Jugar, así que un ini con 40 vuelve a 30). Verificado en el S22: ini `fps=30`,
   pantalla a 30 Hz. El código nativo de 40/60 se queda (`PB_FPS` en `entorno.txt`) solo para pruebas.
+
+### Panorámico real (idea guardada el 2026-12-22, sin empezar)
+
+El usuario lo quiere para más adelante: llenar los 2316x1080 enseñando más campo a los lados, sin estirar ni recortar
+(estirar deformaría un 21 %; ampliar corta ~18 % de la altura).
+
+1. **Prueba rápida** (20-40 min): abrir la cámara solo en la escena principal (720x408) y ver una captura. Entradas:
+   `UVP_ViewProjectionMatrix` y `UVP_ModelViewProjectionMatrix` de los programas de vértices. Idea: escalar la x de recorte por
+   ~0,82 (1,765 / 2,144), dibujar en la misma superficie y presentarla a todo el ancho. El marcador saldrá estirado.
+2. **Bordes** (30 min - 2 h, lo más incierto): el juego descarta lo que cree fuera de la vista; hay que cambiar el aspecto o el
+   campo de visión donde él calcula la cámara (código recompilado), no solo en la GPU. Sin localizar.
+3. **Marcador y menús** (45-90 min): con su forma normal y centrados; revisar los toques (`gpu_ventana_a_panel`).
+4. **Remate** (30 min): opción en el menú (16:9 / panorámico), repeticiones, otras cámaras, vídeos en 16:9, FPS y calor.
+
+Los tiempos son estimaciones. Hace falta el teléfono libre.
