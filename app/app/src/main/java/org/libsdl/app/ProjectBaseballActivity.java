@@ -113,6 +113,82 @@ public class ProjectBaseballActivity extends SDLActivity {
         return r[0];
     }
 
+    /* Teclado del juego (nombre del jugador, de la partida...): dialogos_android.c lo abre por JNI y luego
+     * pregunta tecladoEstado() en cada fotograma. 0 escribiendo, 1 cancelado, 2 aceptado. */
+    private static volatile int sTecEstado = 1;
+    private static volatile String sTecTexto = "";
+    private static android.app.AlertDialog sTecDialogo;   /* solo desde el hilo de la interfaz */
+
+    public static int tecladoEstado() { return sTecEstado; }
+    public static String tecladoTexto() { return sTecTexto; }
+
+    public static void cerrarTeclado() {
+        final android.app.Activity a = (android.app.Activity) mSingleton;
+        if (a == null) return;
+        a.runOnUiThread(new Runnable() { public void run() { if (sTecDialogo != null) sTecDialogo.dismiss(); } });
+    }
+
+    public static void abrirTeclado(final String titulo, final String inicial, final int max) {
+        final android.app.Activity a = (android.app.Activity) mSingleton;
+        sTecTexto = inicial;
+        if (a == null) { sTecEstado = 1; return; }
+        sTecEstado = 0;
+        a.runOnUiThread(new Runnable() {
+            public void run() {
+                try { mostrarTeclado(a, titulo, inicial, max); }
+                catch (Exception e) { android.util.Log.w("ProjectBaseball", "teclado: " + e); sTecEstado = 1; }
+            }
+        });
+    }
+
+    /* El juego solo guarda letras sin acento (mbstowcs/_Wctob quitan el resto: «Peña» quedaba «Pea»).
+     * Se cambian al aceptar, no mientras se escribe, para no estorbar al teclado. */
+    private static String letrasDelJuego(String s) {
+        s = java.text.Normalizer.normalize(s, java.text.Normalizer.Form.NFD).replace('\u2019', '\'').replace('\u2018', '\'');
+        StringBuilder b = new StringBuilder();
+        for (int i = 0; i < s.length(); i++) { char c = s.charAt(i); if (c >= 0x20 && c < 0x7F) b.append(c); }
+        return b.toString();
+    }
+
+    private static void mostrarTeclado(android.app.Activity a, String titulo, String inicial, int max) {
+        final boolean en = OpcionesActivity.ingles(new Ini());
+        final android.widget.EditText t = new android.widget.EditText(new android.view.ContextThemeWrapper(a, android.R.style.Theme_DeviceDefault_Dialog_Alert));
+        t.setSingleLine(true);
+        t.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_CAP_WORDS | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        t.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_DONE | android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI | android.view.inputmethod.EditorInfo.IME_FLAG_NO_FULLSCREEN);
+        if (max > 0) t.setFilters(new android.text.InputFilter[] { new android.text.InputFilter.LengthFilter(max) });
+        t.setText(inicial);
+        t.setSelection(t.getText().length());
+        t.setSelectAllOnFocus(true);
+        android.widget.FrameLayout caja = new android.widget.FrameLayout(a);
+        int m = Math.round(20 * a.getResources().getDisplayMetrics().density);
+        caja.setPadding(m, 0, m, 0);
+        caja.addView(t);
+        final android.app.AlertDialog d = new android.app.AlertDialog.Builder(a, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle(titulo == null || titulo.trim().isEmpty() ? (en ? "Enter text" : "Escribe el texto") : titulo)
+            .setView(caja)
+            .setPositiveButton(en ? "OK" : "Aceptar", new android.content.DialogInterface.OnClickListener() {
+                public void onClick(android.content.DialogInterface x, int w) { sTecTexto = letrasDelJuego(t.getText().toString()); sTecEstado = 2; }
+            })
+            .setNegativeButton(en ? "Cancel" : "Cancelar", null)
+            .create();
+        d.setCanceledOnTouchOutside(false);
+        d.setOnDismissListener(new android.content.DialogInterface.OnDismissListener() {
+            public void onDismiss(android.content.DialogInterface x) { sTecDialogo = null; if (sTecEstado == 0) sTecEstado = 1; }
+        });
+        t.setOnEditorActionListener(new android.widget.TextView.OnEditorActionListener() {   /* «Listo» del teclado = Aceptar */
+            public boolean onEditorAction(android.widget.TextView v, int id, android.view.KeyEvent e) {
+                if (e != null && e.getAction() != android.view.KeyEvent.ACTION_DOWN) return true;
+                d.getButton(android.app.AlertDialog.BUTTON_POSITIVE).performClick();
+                return true;
+            }
+        });
+        d.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_VISIBLE | WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        sTecDialogo = d;
+        d.show();
+        t.requestFocus();
+    }
+
     /* Multijugador: OpcionesActivity pasa "multi" (host o la IP del anfitrión); llega a SDL_main como argumento. */
     @Override
     protected String[] getArguments() {

@@ -223,7 +223,17 @@ static void block_free_addr(uint32_t base) {
 /* UID de un bloque = su dirección base | 1 (siempre positivo como int: las bases están por debajo de 0x80000000? no: usamos índice). */
 #define MEMBLOCK_UID_BASE 0x10000000u
 static uint32_t g_block_uid_base[4096];
-static int g_nuids = 1;
+static int g_nuids = 1;   /* ANDROID p60: siguiente número a probar; los libres (0) se reutilizan */
+static uint32_t uid_nuevo(uint32_t base) {
+    uint32_t uid = 0;
+    EnterCriticalSection(&g_mem_cs);
+    for (int k = 1; k < 4096 && !uid; k++) {
+        int i = g_nuids; g_nuids = i >= 4095 ? 1 : i + 1;
+        if (!g_block_uid_base[i]) { g_block_uid_base[i] = base; uid = MEMBLOCK_UID_BASE + (uint32_t)i; }
+    }
+    LeaveCriticalSection(&g_mem_cs);
+    return uid;
+}
 
 void vita_hle_sceKernelAllocMemBlock(void) {
     char name[32];
@@ -234,19 +244,24 @@ void vita_hle_sceKernelAllocMemBlock(void) {
      * El resto (0xC208060, 0xC20D060, 0xC80D060...) es RAM principal. */
     uint32_t base = (type == 0x9408060u) ? vram_alloc(size, align, name)
                                          : game_alloc(size, align, name);
-    if (!base || g_nuids >= 4096) {
+    uint32_t uid = base ? uid_nuevo(base) : 0;
+    if (base && !uid) block_free_addr(base);
+    if (!uid) {
         printf("[kernel] AllocMemBlock('%s', 0x%X, %u KB) SIN MEMORIA\n", name, type, size >> 10);
         r0 = ERR_NO_MEMORY;
         return;
     }
-    g_block_uid_base[g_nuids] = base;
-    r0 = MEMBLOCK_UID_BASE + (uint32_t)g_nuids++;
-    printf("[kernel] AllocMemBlock('%s', 0x%X, %u KB) -> 0x%08X\n", name, type, size >> 10, base);
+    r0 = uid;
+    static unsigned pedidos;   /* las caras 3D piden uno por fotograma: solo los primeros y uno de cada 1000 */
+    if (++pedidos <= 200 || pedidos % 1000 == 0) {
+        printf("[kernel] AllocMemBlock('%s', 0x%X, %u KB) -> 0x%08X (pedido %u)\n", name, type, size >> 10, base, pedidos);
+        if (pedidos > 200) { extern void gxm_cuenta_objetos(void); gxm_cuenta_objetos(); }
+    }
 }
 
 static uint32_t memblock_base(uint32_t uid) {
     uint32_t i = uid - MEMBLOCK_UID_BASE;
-    return (i > 0 && i < (uint32_t)g_nuids) ? g_block_uid_base[i] : 0;
+    return (i > 0 && i < 4096u) ? g_block_uid_base[i] : 0;
 }
 
 void vita_hle_sceKernelGetMemBlockBase(void) {
@@ -259,8 +274,8 @@ void vita_hle_sceKernelGetMemBlockBase(void) {
 void vita_hle_sceKernelFreeMemBlock(void) {
     uint32_t base = memblock_base(r0);
     if (!base) { r0 = ERR_UNKNOWN_UID; return; }
-    block_free_addr(base);
     g_block_uid_base[r0 - MEMBLOCK_UID_BASE] = 0;
+    block_free_addr(base);
     r0 = 0;
 }
 

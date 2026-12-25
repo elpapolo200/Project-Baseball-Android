@@ -82,6 +82,30 @@ static uint32_t obj_alloc(uint32_t size) {
     return a;
 }
 
+/* ANDROID p60: objetos de 0x40 bytes que el juego crea y destruye sin parar (render targets y sincronización de las caras 3D).
+ * Lista de libres dentro del propio objeto: +0x38 marca, +0x3C siguiente. */
+#define OBJ_VIVO  0x4F56494Fu
+#define OBJ_LIBRE 0x4C494252u
+static uint32_t g_obj_libre; static unsigned g_obj_reusados;
+static volatile char g_obj_cerrojo;
+#define OBJ_CIERRA() while (__atomic_test_and_set(&g_obj_cerrojo, __ATOMIC_ACQUIRE)) Sleep(0)
+#define OBJ_ABRE()   __atomic_clear(&g_obj_cerrojo, __ATOMIC_RELEASE)
+static uint32_t obj40_nuevo(void) {
+    OBJ_CIERRA();
+    uint32_t a = g_obj_libre;
+    if (a) { g_obj_libre = vita_read32(a + 0x3C); memset(vita_mem_ptr(a, 0x40), 0, 0x40); g_obj_reusados++; }
+    else a = obj_alloc(0x40);
+    if (a) vita_write32(a + 0x38, OBJ_VIVO);
+    OBJ_ABRE();
+    return a;
+}
+static void obj40_suelta(uint32_t a) {
+    if (!a || !vita_mem_ptr(a, 0x40)) return;
+    OBJ_CIERRA();
+    if (vita_read32(a + 0x38) == OBJ_VIVO) { vita_write32(a + 0x38, OBJ_LIBRE); vita_write32(a + 0x3C, g_obj_libre); g_obj_libre = a; }
+    OBJ_ABRE();
+}
+
 /* --- GXP -------------------------------------------------------------------- */
 
 static uint32_t gxp_nparams(uint32_t g) { return vita_read32(g + 0x24); }
@@ -269,6 +293,7 @@ typedef struct { uint32_t self, data, w, h, stride, format, type, gamma; } Surf;
 #define MAX_SURF 256
 static Surf g_surf[MAX_SURF];
 static int g_nsurf;
+static int *pb_npal(void);   /* p60 */
 
 static Surf *surf_find(uint32_t self) {
     for (int i = 0; i < g_nsurf; i++) if (g_surf[i].self == self) return &g_surf[i];
@@ -412,23 +437,28 @@ void vita_hle_sceGxmGetRenderTargetMemSize(void) {
 }
 void vita_hle_sceGxmCreateRenderTarget(void) {
     uint32_t params = r0, out = r1;
-    uint32_t self = obj_alloc(0x40);
-    if (!self || !vita_mem_ptr(out, 4)) { r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+    uint32_t self = obj40_nuevo();
+    if (!self || !vita_mem_ptr(out, 4)) { obj40_suelta(self); r0 = GXM_ERR_OUT_OF_MEMORY; return; }
     vita_write32(self, vita_read16(params + 4));
     vita_write32(self + 4, vita_read16(params + 6));
     vita_write32(out, self);
     if (tr()) printf("[gxm] render target 0x%08X %ux%u\n", self, vita_read16(params + 4), vita_read16(params + 6));
     r0 = GXM_OK;
 }
-void vita_hle_sceGxmDestroyRenderTarget(void) { r0 = GXM_OK; }
+void vita_hle_sceGxmDestroyRenderTarget(void) { obj40_suelta(r0); r0 = GXM_OK; }
 
 void vita_hle_sceGxmSyncObjectCreate(void) {
-    uint32_t self = obj_alloc(0x20);
-    if (!self || !vita_mem_ptr(r0, 4)) { r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+    uint32_t self = obj40_nuevo();
+    if (!self || !vita_mem_ptr(r0, 4)) { obj40_suelta(self); r0 = GXM_ERR_OUT_OF_MEMORY; return; }
     vita_write32(r0, self);
     r0 = GXM_OK;
 }
-void vita_hle_sceGxmSyncObjectDestroy(void) { r0 = GXM_OK; }
+void vita_hle_sceGxmSyncObjectDestroy(void) { obj40_suelta(r0); r0 = GXM_OK; }
+void gxm_cuenta_objetos(void) {
+    printf("[objetos] superficies %d/%d, vprog %d, fprog %d de %d, paletas %d, objetos %u KB de 4096, reutilizados %u\n",
+           g_nsurf, MAX_SURF, g_nvp, g_nfp, MAX_PROGS, *pb_npal(), (g_obj_top - g_obj_base) >> 10, g_obj_reusados);
+    fflush(stdout);
+}
 
 /* ========================================================================== */
 /* Superficies                                                                */
@@ -1133,6 +1163,7 @@ void vita_hle_sceGxmProgramIsFragColorUsed(void) {
 #define MAX_PAL 1024
 static uint32_t g_pal_data[MAX_PAL], g_pal_addr[MAX_PAL];
 static int g_npal;
+static int *pb_npal(void) { return &g_npal; }   /* p60 */
 
 static void tex_init(uint32_t t, uint32_t data, uint32_t fmt, uint32_t w, uint32_t h, uint32_t mips, uint32_t type) {
     if (!vita_mem_ptr(t, 16)) return;
@@ -2893,6 +2924,34 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
         viewport[0] = viewport[1] = 0.0f;
         viewport[2] = (float)c->tw; viewport[3] = (float)c->th;
     }
+#ifdef __ANDROID__   /* ANDROID p59: marcador del partido con su forma normal en la imagen panorámica */
+    if (c->tw == 720 && c->th == 408 && v->mvp && d.vp_enable && d.depth_func == 7) {
+        extern float pb_pano_proporcion(void);
+        float a = pb_pano_proporcion(), m[16];
+        if (a > 0.0f && read_matrix(c, v->mvp, m) && fabsf(m[12] + 480.0f) < 0.5f && fabsf(m[15] - 480.0f) < 0.5f && fabsf(m[0] - 1.0f) < 0.01f && m[3] == 0.0f) {
+            float mn = 1e9f, mx = -1e9f;
+            for (int k = 0; k < v->nattr; k++) {
+                const Attr *at = &v->attr[k];
+                if (at->slot != SLOT_POS || at->stream >= 16 || !streams[at->stream]) continue;
+                uint32_t st = v->stride[at->stream], n = maxsrc - crudo_lo + 1;
+                const uint8_t *q = (const uint8_t *)vita_mem_ptr(streams[at->stream] + at->offset + crudo_lo * st, (n - 1) * st + comp_size(at->format) * at->comps);
+                if (!q) break;
+                for (uint32_t i = 0; i < n && i < 1024; i++) {
+                    float x[3] = { 0, 0, 0 };
+                    for (int ci = 0; ci < at->comps && ci < 3; ci++) x[ci] = read_comp(q + i * st, at->format, ci);
+                    float w = m[3] * x[0] + m[7] * x[1] + m[11] * x[2] + m[15], y = w > 1.0f ? (m[0] * x[0] + m[4] * x[1] + m[8] * x[2] + m[12]) / w : -9.0f;
+                    if (y < mn) mn = y;
+                    if (y > mx) mx = y;
+                }
+                break;
+            }
+            if (mn <= mx && !(mn <= -0.99f && mx >= 0.99f)) {
+                float k = (960.0f / 544.0f) / a, cx = (float)c->tw * 0.5f;
+                viewport[0] = cx + (viewport[0] - cx) * k; viewport[2] *= k;
+            }
+        }
+    }
+#endif
     if (env_cached("MLB15_DS_TRAZA") && c->tw == 2048 && c->th == 1024) {
         static int n;
         if (n++ < 6)

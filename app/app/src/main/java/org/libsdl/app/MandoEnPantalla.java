@@ -70,6 +70,9 @@ public class MandoEnPantalla extends View {
 
     /* Desde la pantalla de opciones: mostrar al empezar, tamaño (0,7-1,4) y opacidad (0,2-1). */
     public void config(boolean mostrar, float escala, float opacidad) { visible = mostrar; esc = escala; setAlpha(opacidad); invalidate(); }
+    /* Muestra pequeña en el menú (Controles): ni responde al dedo ni se atenúa. */
+    private boolean muestra;
+    public void muestra() { muestra = true; }
     public void vibracion(boolean si) { vibrar = si; }
     private float recorrido = 1.0f;   /* cuánto hay que mover el pulgar para llegar a tope, en radios de la palanca */
     public void recorrido(int porciento) { recorrido = Math.max(80, Math.min(250, porciento)) / 100f; }
@@ -123,6 +126,7 @@ public class MandoEnPantalla extends View {
         if (tocando) ultimoToque = System.currentTimeMillis();
         float meta = (tocando || System.currentTimeMillis() - ultimoToque < ESPERA_ATENUAR) ? 1f : 0.42f;
         if (!visible) meta = 0.35f;
+        if (muestra) { meta = presencia = 1f; }
         if (Math.abs(meta - presencia) > 0.01f) { presencia += (meta - presencia) * Math.min(1f, dt * (meta > presencia ? 14f : 3f)); moviendo = true; } else presencia = meta;
 
         moviendo |= anima(ocultar, paso);
@@ -143,7 +147,7 @@ public class MandoEnPantalla extends View {
             }
         }
         if (moviendo) postInvalidateOnAnimation();
-        else if (presencia > 0.5f && visible) postInvalidateDelayed(ESPERA_ATENUAR + 50);   /* para empezar a atenuar */
+        else if (presencia > 0.5f && visible && !muestra) postInvalidateDelayed(ESPERA_ATENUAR + 50);   /* para empezar a atenuar */
     }
     private boolean anima(Boton o, float paso) {
         float m = o.pulsado ? 1f : 0f;
@@ -320,6 +324,7 @@ public class MandoEnPantalla extends View {
 
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (muestra) return false;
         int a = e.getActionMasked(), i = e.getActionIndex(), id = e.getPointerId(i);
         boolean usado = false;
         switch (a) {

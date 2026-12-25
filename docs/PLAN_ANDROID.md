@@ -688,17 +688,63 @@ launcher de PC.
   `[android] fps=30` (también al pulsar Jugar, así que un ini con 40 vuelve a 30). Verificado en el S22: ini `fps=30`,
   pantalla a 30 Hz. El código nativo de 40/60 se queda (`PB_FPS` en `entorno.txt`) solo para pruebas.
 
-### Panorámico real (idea guardada el 2026-12-22, sin empezar)
+### Congelado al cambiar jugadores en el roster (parches 60 y 61, 2026-12-23)
 
-El usuario lo quiere para más adelante: llenar los 2316x1080 enseñando más campo a los lados, sin estirar ni recortar
-(estirar deformaría un 21 %; ampliar corta ~18 % de la altura).
+Los jugadores sin foto (ligas menores) se dibujan con una cara 3D. Eso destapó dos fallos del port:
 
-1. **Prueba rápida** (20-40 min): abrir la cámara solo en la escena principal (720x408) y ver una captura. Entradas:
-   `UVP_ViewProjectionMatrix` y `UVP_ModelViewProjectionMatrix` de los programas de vértices. Idea: escalar la x de recorte por
-   ~0,82 (1,765 / 2,144), dibujar en la misma superficie y presentarla a todo el ancho. El marcador saldrá estirado.
-2. **Bordes** (30 min - 2 h, lo más incierto): el juego descarta lo que cree fuera de la vista; hay que cambiar el aspecto o el
-   campo de visión donde él calcula la cámara (código recompilado), no solo en la GPU. Sin localizar.
-3. **Marcador y menús** (45-90 min): con su forma normal y centrados; revisar los toques (`gpu_ventana_a_panel`).
-4. **Remate** (30 min): opción en el menú (16:9 / panorámico), repeticiones, otras cámaras, vídeos en 16:9, FPS y calor.
+- **El congelado (p61, gpu_vk.c):** al intercambiar dos jugadores sin foto en Options > Roster Control > Player Movement, el juego
+  borra las caras viejas a mitad de una escena y llama a `sceGxmFinish`. El hilo GPU tiene `g_cs` desde el principio hasta el final de
+  la escena; el principal esperaba ese cerrojo y la escena la tenía que cerrar él. Bloqueo para siempre. Ahora, con una escena
+  abierta, la espera va por la cola (`CQ_COMPLETA`) y la hace el hilo GPU. Señal en log.txt: `[gxm] espera a la GPU con una escena abierta`.
+- **Memoria agotada (p60, hle_kernel.c y gxm.c):** cada cara pide unos 40 bloques «RTdriver», y crear jugador en RTTS uno por
+  fotograma. Los números de bloque no se reutilizaban: a los 4095 todo daba «SIN MEMORIA» (unos 100 jugadores vistos, o ~1 min
+  creando jugador). Ahora se reutilizan, igual que los render targets y objetos de sincronización.
+- **Cómo se encontró:** `datos/pilas.txt` (lo escribe el vigilante a los 30 s sin fotogramas) y el dueño del mutex leído de
+  `/proc/<pid>/mem` con `run-as`. Ojo: los «60 FPS» en pantalla no valen como señal de vida; es la última imagen.
+- **Probado en el S22:** el mismo cambio se congela con la versión anterior (dos veces, una recién abierto el juego) y funciona con
+  esta. Cuatro intercambios sin foto, uno de ellos tras más de 6000 pedidos de memoria, sin ningún «SIN MEMORIA». Sin probar: traspasos dentro de
+  Franchise y guardar el roster cambiado.
 
-Los tiempos son estimaciones. Hace falta el teléfono libre.
+### Teclado para escribir nombres (2026-12-23)
+
+`sceImeDialog` abre un cuadro con el teclado de Android: `ime_init`/`ime_mira` en `dialogos_android.c` y `abrirTeclado` en
+`ProjectBaseballActivity.java`. Antes devolvía al momento el texto inicial y en Road to the Show no se podía poner nombre.
+
+- No bloquea: el juego sigue dibujando y pregunta el estado en cada fotograma. Con `MLB15_PAD_GUION` (pruebas) no se abre.
+- El juego solo guarda ASCII (`mbstowcs`/`_Wctob`): al aceptar se quitan los acentos («Peña» -> «Pena»). Sin eso se perdía la ñ.
+- Probado en el S22 en RTTS: nombre y apellido, aceptar (botón y tecla del teclado), cancelar, largo máximo (11), nombre vacío (el
+  juego avisa y conserva el que había) y una notificación encima. Sin probar: otras pantallas con texto y mando Bluetooth.
+
+### Panorámico real (parche 59, 2026-12-22)
+
+Opción «Pantalla en el partido: 16:9 / Panorámica» (`[video] panoramico`, `PB_PANO`; apagada por defecto). Durante el partido la
+imagen llena la pantalla y se ve más campo a los lados, sin estirar ni recortar. Los menús siguen en 16:9.
+
+- **Cámara:** la «Game Camera» está en `[0x81E60CA8]`; su objeto de proyección en `+0x468` y la proporción en `+0x20` (16/9 de
+  fábrica). `pb_pano_camara` (hle_display.c) pone la de la ventana en cada fotograma. El juego calcula con ella la proyección y
+  también lo que se ve, así que no faltan gradas ni jugadores en los bordes. No toca `libjuego.so`.
+- **Ojo, «proporción automática»:** el bit 2 de `+0x6C` de la proyección se copia (sub_813D79DC) a «RenderCamera», la que dibuja, y
+  con él puesto esa vuelve a 960/544. La primera versión del parche no lo quitaba y la imagen salía solo estirada un 21 %. Ahora se
+  quita durante el partido y se repone al salir. Para comprobarlo: comparar con una captura 16:9; el centro debe coincidir.
+- **Presentación:** el partido se dibuja y se presenta a 720x408 y los menús a 960x544; solo la de 720x408 va a todo lo ancho.
+  Máximo 2,40:1; en ventanas de menos de 1,80:1 no hace nada. «Ampliar imagen» no se usa con el panorámico.
+- **Marcador:** todo lo plano usa una cámara fija («ElementRenderer»: x de 0 a 960 a distancia 480). gxm.c la reconoce por la
+  matriz y encoge esos dibujos hacia el centro; los que ocupan todo el ancho (fundidos, franjas) se dejan. La zona de strike y
+  las marcas de los lanzamientos usan la cámara del campo y salen bien solas.
+- **Toques:** se miden sobre el cuadro 16:9 del centro. PAUSE es de deslizar, no de tocar (igual que en 16:9).
+- **Comprobado en el S22** (`fuente/ver_partido.py`, capturas en `pruebas/ver_*`): bateo, lanzamiento, jugada de campo, árbitro,
+  paneos del estadio, pausa y repetición, en un solo estadio (AT&T Park, de día).
+- **Sin comprobar:** otros estadios y modos (Home Run Derby, Road to the Show), partido entero, multijugador y otros teléfonos.
+  Lo que se dibuja con `sub_81AF3FA0` (análisis del swing) podría quedar algo corrido si sale lejos del centro.
+- **Coste:** ninguno medible en 60 s a Máximos (x1,5 + FXAA), alternando: panorámica 56,1 y 59,0 FPS; 16:9 59,2 y 55,1
+  (`pruebas/g60_pn1/nn1/nn2/pn2.txt`). Partido de 270 s en panorámica: 45,4 de media, de 39,4 a 42,5 °C (sin pareja en 16:9).
+
+### Menú nuevo (2026-12-23)
+
+- `OpcionesActivity.java` rehecha: portada (estado, JUGAR y cuatro apartados) y Gráficos / Controles / Multijugador / Ajustes. Diseño
+  elegido por el usuario entre dos (`pruebas/diseno_launcher/menu_nuevo.png`; el descartado es `menu_marcador.png`).
+- Quitados «Brillo», «Nitidez» y «Ampliar imagen»: al guardar se escriben siempre 85, 35 y 100. El port sigue leyendo las claves.
+- La muestra de Controles es el propio `MandoEnPantalla` en pequeño (`muestra()`: sin toques ni atenuado).
+- Se guarda al volver a la portada, al salir de la app y al tocar JUGAR. Atrás vuelve a la portada.
+- Portada: `res/drawable-nodpi/portada.webp` (= `docs/logo_original.webp`). Sin barra de navegación y usando también la zona de la cámara.
+- Probado en el S22: guardar, inglés, restaurar, código no válido, sin eboot, 640x360 dp simulado y JUGAR hasta el menú del juego.

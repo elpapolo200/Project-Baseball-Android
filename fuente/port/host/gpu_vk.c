@@ -357,6 +357,15 @@ static VkRenderPass g_passf[NTFMT], g_passf_load[NTFMT];
 static VkRenderPass g_pass_raw, g_pass_raw_load;
 /* p33: dónde queda la imagen del juego dentro de la ventana (x, y, ancho, alto; puede salirse si hay zoom) */
 static volatile int32_t g_pres_rect[4];
+/* ANDROID p59: proporción de la ventana si el panorámico está puesto y la ventana es más ancha que 16:9; 0 = apagado */
+static VkExtent2D g_swap_ext;
+float pb_pano_proporcion(void) {
+    static int on = -1;
+    if (on < 0) { extern int launcher_ini_int(const char *, const char *, int); const char *e = getenv("PB_PANO"); on = e ? atoi(e) : launcher_ini_int("video", "panoramico", 0); }
+    if (on <= 0 || !g_swap_ext.width || !g_swap_ext.height) return 0.0f;
+    float a = (float)g_swap_ext.width / (float)g_swap_ext.height;
+    return a < 1.80f ? 0.0f : a > 2.40f ? 2.40f : a;
+}
 int gpu_ventana_a_panel(int mx, int my, int *px, int *py) {   /* punto de la ventana -> panel táctil de la Vita (1920x1088) */
     int32_t x0 = g_pres_rect[0], y0 = g_pres_rect[1], w = g_pres_rect[2], h = g_pres_rect[3];
     if (w <= 0 || h <= 0) return 0;
@@ -4073,12 +4082,17 @@ void gpu_present(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride) {
     { static int zoom = -1;
       if (zoom < 0) { extern int launcher_ini_int(const char *, const char *, int); const char *e = getenv("PB_ZOOM");
                       zoom = e ? atoi(e) : launcher_ini_int("video", "zoom", 100); if (zoom < 100) zoom = 100; if (zoom > 125) zoom = 125; }
-      dw = dw * (uint32_t)zoom / 100u; dh = dh * (uint32_t)zoom / 100u; }
+      if (pb_pano_proporcion() <= 0.0f) { dw = dw * (uint32_t)zoom / 100u; dh = dh * (uint32_t)zoom / 100u; } }
+    uint32_t dw16 = dw, dh16 = dh;   /* p59: cuadro 16:9 (toque) */
+    if (w == 720 && pb_pano_proporcion() > 0.0f) { dh = wh; dw = (uint32_t)((float)wh * pb_pano_proporcion() + 0.5f); if (dw > ww) dw = ww; }
 #endif
     uint32_t vw = dw < ww ? dw : ww, vh = dh < wh ? dh : wh;         /* parte de la imagen que cabe en la ventana */
     int32_t rx = (int32_t)(dw - vw) / 2, ry = (int32_t)(dh - vh) / 2;   /* recorte (en píxeles de destino) */
     int32_t ox = (int32_t)(ww - vw) / 2, oy = (int32_t)(wh - vh) / 2;
     g_pres_rect[0] = ox - rx; g_pres_rect[1] = oy - ry; g_pres_rect[2] = (int32_t)dw; g_pres_rect[3] = (int32_t)dh;
+#ifdef __ANDROID__   /* p59 */
+    if (dw16 != dw) { g_pres_rect[0] = ((int32_t)ww - (int32_t)dw16) / 2; g_pres_rect[1] = ((int32_t)wh - (int32_t)dh16) / 2; g_pres_rect[2] = (int32_t)dw16; g_pres_rect[3] = (int32_t)dh16; }
+#endif
     VkImage pimg = upload_cpu ? t->simg : t->img;   /* la memoria guest va a tamaño nativo */
     VkImageView pview = upload_cpu ? (t->simg != t->img ? t->sview : t->view) : target_present_view(t);
     uint32_t pw = upload_cpu ? w : t->sw, ph = upload_cpu ? h : t->sh;
@@ -4232,7 +4246,8 @@ void gpu_present(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride) {
 #undef gpu_sync_all_m
 #include <pthread.h>
 #define CQ_SIZE (48u << 20)
-enum { CQ_SALTO = 1, CQ_CRUDO = 2, CQ_V3K = 3, CQ_BEGIN = 4, CQ_END = 5, CQ_DEPTH = 6, CQ_PRESENT = 7, CQ_WANTRAW = 8, CQ_REPITE = 9 };
+enum { CQ_SALTO = 1, CQ_CRUDO = 2, CQ_V3K = 3, CQ_BEGIN = 4, CQ_END = 5, CQ_DEPTH = 6, CQ_PRESENT = 7, CQ_WANTRAW = 8, CQ_REPITE = 9, CQ_COMPLETA = 10 };
+static void cq_completa(uint32_t motivo);   /* ANDROID p61 */
 typedef struct { uint32_t tipo, bytes; uint32_t a[9]; } CqSimple;
 static volatile unsigned g_cq_pres_enc, g_cq_pres_hecho;   /* presentaciones encoladas / hechas */
 typedef struct {
@@ -4342,6 +4357,7 @@ static void *cq_hilo(void *x) {
             case CQ_DEPTH: gpu_scene_depth_impl(q->a[0]); break;
             case CQ_PRESENT: gpu_present_impl(q->a[0], q->a[1], q->a[2], q->a[3]); __atomic_add_fetch(&g_cq_pres_hecho, 1, __ATOMIC_RELEASE); break;
             case CQ_WANTRAW: gpu_target_want_raw16(); break;
+            case CQ_COMPLETA: cq_completa(q->a[0]); break;   /* p61 */
             }
         }
         pthread_mutex_lock(&g_cq_mx);
@@ -4524,10 +4540,24 @@ void gpu_present(uint32_t addr, uint32_t width, uint32_t height, uint32_t stride
     g_cq_pres_enc++;
     cq_simple(CQ_PRESENT, a, 4);
 }
-void gpu_sync_all(void) { cq_vacia(); gpu_sync_all_impl(); }
-void gpu_sync_all_m(int motivo) { cq_vacia(); gpu_sync_all_m_impl(motivo); }
+/* p61: con una escena abierta el hilo GPU tiene g_cs hasta que se cierre: que complete él las escenas anteriores. */
+static int completa_en_escena(uint32_t motivo) {
+    if (!(cq_activo() && pb_async_activo() && g_pb_en_escena)) return 0;
+    static unsigned n;
+    if (++n == 1 || n % 1000 == 0) printf("[gxm] espera a la GPU con una escena abierta: %u\n", n);
+    cq_simple(CQ_COMPLETA, &motivo, 1);
+    cq_vacia();
+    return 1;
+}
+void gpu_sync_all(void) { if (completa_en_escena(3)) return; cq_vacia(); gpu_sync_all_impl(); }
+void gpu_sync_all_m(int motivo) { if (completa_en_escena((uint32_t)motivo)) return; cq_vacia(); gpu_sync_all_m_impl(motivo); }
+static void finish_ligero_impl(void);
+static void cq_completa(uint32_t motivo) { if (motivo == 0x100u) finish_ligero_impl(); else gpu_sync_all_m_impl((int)motivo); }
 void gpu_finish_ligero(void) {   /* ANDROID p45: sceGxmFinish sin esperar a las escenas que se quedan en la GPU */
-    { static int sin_cola = -1; if (sin_cola < 0) sin_cola = getenv("PB_FINISH_SIN_COLA") != NULL; if (!sin_cola) cq_vacia(); }
+    { static int sin_cola = -1; if (sin_cola < 0) sin_cola = getenv("PB_FINISH_SIN_COLA") != NULL; if (completa_en_escena(0x100u)) return; if (!sin_cola) cq_vacia(); }   /* p61 */
+    finish_ligero_impl();
+}
+static void finish_ligero_impl(void) {
     if (!g_ok) return;
     EnterCriticalSection(&g_cs);
     for (int k = 0; k < g_nctx; k++) {

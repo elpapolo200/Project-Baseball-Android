@@ -1,6 +1,16 @@
 package org.libsdl.app;
 
 import android.app.Activity;
+import android.app.AlertDialog;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.Drawable;
+import android.graphics.drawable.LayerDrawable;
+import android.graphics.drawable.StateListDrawable;
+import android.text.SpannableString;
+import android.text.style.ForegroundColorSpan;
+import android.view.DisplayCutout;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.content.Intent;
 import android.graphics.Color;
 import android.graphics.Typeface;
@@ -32,23 +42,25 @@ import java.net.InetAddress;
 import java.net.NetworkInterface;
 import java.util.Collections;
 
-/* Pantalla de opciones antes de jugar (como la ventana de opciones del launcher de PC): gráficos,
- * botones en pantalla y comprobación de la carpeta. Lo guarda en ProjectBaseball.ini y abre el juego
- * (ProjectBaseballActivity). Hecha con vistas en código: sin XML. */
+/* Menú antes de jugar (diseño nuevo, 2026-12-23): portada con JUGAR y cuatro apartados (Gráficos, Controles,
+ * Multijugador y Ajustes). Lo guarda en ProjectBaseball.ini y abre el juego (ProjectBaseballActivity).
+ * Hecho con vistas en código: sin XML (solo los iconos y la portada van en res). */
 public class OpcionesActivity extends Activity {
-    private static final int FONDO = Color.rgb(18, 20, 26), PANEL = Color.rgb(30, 33, 42), TEXTO = Color.rgb(235, 236, 240),
-                             GRIS = Color.rgb(150, 155, 170), ACENTO = Color.rgb(58, 130, 246), OK = Color.rgb(70, 190, 120),
-                             MAL = Color.rgb(230, 90, 90);
+    private static final int FONDO = 0xFF05122F, PANEL = 0xFF0D2150, PANEL2 = 0xFF1A356F, TEXTO = 0xFFEFF4FF, GRIS = 0xFFA3B5DD,
+                             LINEA = 0xFF16305F, ACENTO = 0xFF2F7BFF, ROJO = 0xFFD3202A, OK = 0xFF5FD39A, MAL = 0xFFFF8A8A, AVISO = 0xFFFFC55C;
+    private static final int INICIO = 0, GRAFICOS = 1, CONTROLES = 2, MULTI = 3, AJUSTES = 4;
+    private int pagina = INICIO;
     private Ini ini;
-    private LinearLayout raiz;
-    private TextView estado;
-    private Button jugar;
+    private TextView nota;                       /* frase de ayuda de Gráficos: la de la última opción tocada */
+    private boolean cambios;                     /* hay opciones sin guardar */
+    /* resultado de comprobar() */
+    private boolean todoBien, porPreparar, faltaEboot;
+    private String textoEstado = "";
     /* valores */
-    private int res, fps, brillo, nitidez, tamBotones, opacidad, zoom, publico;
+    private int res, fps, tamBotones, opacidad, publico, pano;
     private boolean verFps, verTemp, suavizado, sombras, jugAlta, botones;
     private static boolean en;   /* textos en inglés ([android] idioma=en) */
     private static final int ELEGIR_EBOOT = 7;
-    private Button botonEboot;
 
     /* eboot.bin elegido: convertirlo a ProjectBaseball/eboot.elf (o copiarlo si ya es un ELF) */
     @Override
@@ -64,7 +76,7 @@ public class OpcionesActivity extends Activity {
         construir();
     }
 
-    /* Idioma de la app: [android] idioma = es (por defecto) / en (selector «Idioma / Language»). */
+    /* Idioma de la app: [android] idioma = es (por defecto) / en (Ajustes > Idioma). */
     static boolean ingles(Ini ini) {
         return ini.get("android", "idioma", "es").equals("en");
     }
@@ -75,9 +87,15 @@ public class OpcionesActivity extends Activity {
         super.onCreate(b);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().getDecorView().setBackgroundColor(FONDO);
+        WindowManager.LayoutParams a = getWindow().getAttributes();
+        a.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
+        getWindow().setAttributes(a);
+        if (b != null) pagina = b.getInt("pagina", INICIO);
         try { en = ingles(new Ini()); Fallos.avisar(this, en); } catch (Throwable e) { }   /* último cierre anormal, si lo hubo */
         Actualizacion.mirar(this, en);   /* ¿hay versión nueva en GitHub? */
     }
+    @Override
+    protected void onSaveInstanceState(Bundle b) { super.onSaveInstanceState(b); b.putInt("pagina", pagina); }
 
     @Override
     protected void onResume() {
@@ -86,6 +104,17 @@ public class OpcionesActivity extends Activity {
         construir();   /* al volver de dar el permiso se relee todo */
         Actualizacion.alVolver(this);
     }
+    @Override
+    protected void onPause() { guardarSiHace(); super.onPause(); }
+
+    @Override
+    public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) pantallaCompleta(); }
+    private void pantallaCompleta() {
+        getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY | View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+            | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+    }
+    @Override
+    public void onBackPressed() { if (pagina != INICIO) ir(INICIO); else super.onBackPressed(); }
 
     private boolean permiso() {
         return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
@@ -106,28 +135,16 @@ public class OpcionesActivity extends Activity {
     @Override
     public void onRequestPermissionsResult(int c, String[] p, int[] r) { construir(); }
 
-    private int dp(float v) { return (int) TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics()); }
-    private GradientDrawable fondo(int color, float radio) {
-        GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radio)); return g;
-    }
-    private TextView texto(String s, float sp, int color, boolean negrita) {
-        TextView t = new TextView(this); t.setText(s); t.setTextSize(sp); t.setTextColor(color);
-        if (negrita) t.setTypeface(Typeface.DEFAULT_BOLD);
-        return t;
-    }
-
-    private void construir() {
+    /* ---- valores ---- */
+    private void cargar() {
         ini = new Ini();
         en = ingles(ini);
-        res = clamp(ini.getInt("video", "resolucion", 1), 1, 2);
         /* segmento: 0 = x1, 1 = x1,5 ([video] media=1), 2 = x2 */
-        res = res >= 2 ? 2 : (ini.getInt("video", "media", 0) != 0 ? 1 : 0);
+        res = ini.getInt("video", "resolucion", 1) >= 2 ? 2 : (ini.getInt("video", "media", 0) != 0 ? 1 : 0);
         fps = ini.getInt("android", "fps", 30) >= 50 ? 60 : 30;
         verFps = ini.getInt("video", "mostrar_fps", 0) != 0;
         verTemp = ini.getInt("video", "mostrar_temp", 1) != 0;
-        brillo = clamp(ini.getInt("video", "brillo", 85), 50, 120);
-        nitidez = clamp(ini.getInt("video", "nitidez", 35), 0, 100);
-        zoom = clamp(ini.getInt("video", "zoom", 100), 100, 125);
+        pano = ini.getInt("video", "panoramico", 0) != 0 ? 1 : 0;
         suavizado = ini.getInt("video", "suavizado", 1) != 0;
         sombras = ini.getInt("video", "sombra_jugadores", 1) != 0;
         jugAlta = ini.getInt("video", "jugadores_alta", 1) != 0;
@@ -136,207 +153,370 @@ public class OpcionesActivity extends Activity {
         botones = ini.getInt("pantalla_tactil", "botones", 1) != 0;
         tamBotones = clamp(ini.getInt("pantalla_tactil", "tamano", 100), 70, 140);
         opacidad = clamp(ini.getInt("pantalla_tactil", "opacidad", 80), 20, 100);
+        cambios = false;
+    }
+    private void construir() { cargar(); comprobar(); pintar(); }
+    private void ir(int p) { guardarSiHace(); pagina = p; pintar(); }
+    private void guardarSiHace() { if (cambios && permiso()) guardar(); }
 
-        ScrollView sv = new ScrollView(this);
-        raiz = new LinearLayout(this);
-        raiz.setOrientation(LinearLayout.VERTICAL);
-        raiz.setPadding(dp(24), dp(18), dp(24), dp(24));
-        sv.addView(raiz);
+    /* ---- piezas ---- */
+    private int dp(float v) { return Math.round(TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, getResources().getDisplayMetrics())); }
+    private static LinearLayout.LayoutParams lp(int w, int h, float peso) { return new LinearLayout.LayoutParams(w, h, peso); }
+    private static final int LLENO = ViewGroup.LayoutParams.MATCH_PARENT, JUSTO = ViewGroup.LayoutParams.WRAP_CONTENT;
+    private GradientDrawable fondo(int color, float radio) {
+        GradientDrawable g = new GradientDrawable(); g.setColor(color); g.setCornerRadius(dp(radio)); return g;
+    }
+    /* fondo de algo que se toca: más claro al pulsar y con borde blanco si se llega con un mando */
+    private Drawable tocable(int color, int pulsado, float radio) {
+        StateListDrawable s = new StateListDrawable();
+        GradientDrawable foco = fondo(color, radio); foco.setStroke(dp(2), Color.WHITE);
+        s.addState(new int[] { android.R.attr.state_pressed }, fondo(pulsado, radio));
+        s.addState(new int[] { android.R.attr.state_focused }, foco);
+        s.addState(new int[0], fondo(color, radio));
+        return s;
+    }
+    private static Typeface letra(boolean estrecha, int peso, boolean cursiva) {
+        return Typeface.create(Typeface.create(estrecha ? "sans-serif-condensed" : "sans-serif", Typeface.NORMAL), peso, cursiva);
+    }
+    private TextView texto(String s, float sp, int color, int peso) {
+        TextView t = new TextView(this); t.setText(s); t.setTextSize(sp); t.setTextColor(color); t.setTypeface(letra(false, peso, false));
+        return t;
+    }
+    private TextView titulo(String s, float sp, boolean cursiva) {
+        TextView t = texto(s, sp, TEXTO, 400); t.setTypeface(letra(true, 800, cursiva)); t.setIncludeFontPadding(false);
+        return t;
+    }
+    private LinearLayout caja(int orientacion) { LinearLayout l = new LinearLayout(this); l.setOrientation(orientacion); return l; }
+    private ImageView icono(int id, int color) {
+        ImageView i = new ImageView(this); i.setImageResource(id); i.setColorFilter(color); return i;
+    }
+    private Button boton(String s, int color, int pulsado, View.OnClickListener f) {
+        Button b = new Button(this);
+        b.setText(s); b.setAllCaps(false); b.setTextSize(15); b.setTextColor(Color.WHITE); b.setTypeface(letra(false, 600, false));
+        b.setBackground(tocable(color, pulsado, 10)); b.setStateListAnimator(null);
+        b.setMinHeight(0); b.setMinimumHeight(0); b.setPadding(dp(18), 0, dp(18), 0);
+        b.setOnClickListener(f);
+        return b;
+    }
+    private View botonJugar(float sp, int icono) {
+        LinearLayout l = caja(LinearLayout.HORIZONTAL); l.setGravity(Gravity.CENTER);
+        l.setBackground(tocable(ROJO, 0xFFA9161F, 12)); l.setPadding(dp(20), 0, dp(20), 0);
+        l.setClickable(true); l.setFocusable(true); l.setOnClickListener(v -> empezar());
+        l.setContentDescription(t("Jugar", "Play"));
+        LinearLayout.LayoutParams li = lp(dp(icono), dp(icono), 0); li.rightMargin = dp(icono * 0.55f);
+        l.addView(icono(R.drawable.ic_jugar, Color.WHITE), li);
+        l.addView(titulo(t("JUGAR", "PLAY"), sp, false));
+        return l;
+    }
 
-        /* cabecera: título + botón JUGAR */
-        LinearLayout cab = new LinearLayout(this);
-        cab.setOrientation(LinearLayout.HORIZONTAL); cab.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout tit = new LinearLayout(this); tit.setOrientation(LinearLayout.VERTICAL);
-        tit.addView(texto("Project Baseball", 26, TEXTO, true));
-        tit.addView(texto(t("port nativo de MLB 15 The Show · opciones", "native port of MLB 15 The Show · options") + " · v" + Actualizacion.instalada(this), 13, GRIS, false));
-        cab.addView(tit, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        jugar = new Button(this);
-        jugar.setText(t("JUGAR", "PLAY")); jugar.setTextSize(18); jugar.setTypeface(Typeface.DEFAULT_BOLD); jugar.setTextColor(Color.WHITE);
-        jugar.setBackground(fondo(ACENTO, 12)); jugar.setPadding(dp(36), dp(12), dp(36), dp(12));
-        jugar.setOnClickListener(v -> empezar());
-        cab.addView(jugar);
-        raiz.addView(cab);
+    /* ---- pantallas ---- */
+    private void pintar() {
+        nota = null;
+        FrameLayout raiz = new FrameLayout(this); raiz.setBackgroundColor(FONDO);
+        if (pagina == INICIO) inicio(raiz);
+        else {
+            LinearLayout v = caja(LinearLayout.VERTICAL);
+            v.addView(cabecera(), lp(LLENO, dp(60), 0));
+            ScrollView sv = new ScrollView(this); sv.setFillViewport(true); sv.setVerticalScrollBarEnabled(false);
+            LinearLayout c = caja(LinearLayout.VERTICAL); c.setPadding(0, dp(6), 0, dp(12));
+            sv.addView(c, new ViewGroup.LayoutParams(LLENO, JUSTO));
+            v.addView(sv, lp(LLENO, 0, 1));
+            if (pagina == GRAFICOS) graficos(c, v); else if (pagina == CONTROLES) controles(c); else if (pagina == MULTI) multi(c); else ajustes(c);
+            raiz.addView(v, new FrameLayout.LayoutParams(LLENO, LLENO));
+            margenes(v, 0);
+        }
+        setContentView(raiz);
+        pantallaCompleta();
+    }
+    /* 32 dp a los lados, o más si la cámara de la pantalla lo pide */
+    private void margenes(View v, int arriba) {
+        v.setPadding(dp(32), dp(arriba), dp(32), dp(arriba));
+        v.setOnApplyWindowInsetsListener((x, in) -> {
+            DisplayCutout k = in.getDisplayCutout();
+            x.setPadding(Math.max(dp(32), k == null ? 0 : k.getSafeInsetLeft() + dp(4)), dp(arriba), Math.max(dp(32), k == null ? 0 : k.getSafeInsetRight() + dp(4)), dp(arriba));
+            return in;
+        });
+    }
 
-        /* estado de la carpeta */
-        estado = texto("", 13, GRIS, false);
-        estado.setPadding(dp(14), dp(10), dp(14), dp(10));
-        estado.setBackground(fondo(PANEL, 10));
-        LinearLayout.LayoutParams lpE = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lpE.topMargin = dp(14);
-        raiz.addView(estado, lpE);
-        /* elegir el eboot.bin descifrado (p. ej. el de Vita3K) con el selector de archivos de Android */
-        botonEboot = new Button(this);
-        botonEboot.setText(t("Elegir eboot.bin", "Choose eboot.bin")); botonEboot.setAllCaps(false); botonEboot.setTextColor(Color.WHITE);
-        botonEboot.setBackground(fondo(ACENTO, 10));
-        botonEboot.setOnClickListener(v -> {
+    private void inicio(FrameLayout raiz) {
+        android.graphics.Point pt = new android.graphics.Point(); getWindowManager().getDefaultDisplay().getRealSize(pt);
+        int ancho = Math.max(pt.x, pt.y), alto = Math.min(pt.x, pt.y), arte = Math.min(alto, Math.round(ancho * 0.47f));
+        ImageView im = new ImageView(this); im.setImageResource(R.drawable.portada); im.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        raiz.addView(im, new FrameLayout.LayoutParams(arte, LLENO, Gravity.RIGHT));
+        View velo = new View(this);   /* la portada se funde con el fondo por la izquierda */
+        velo.setBackground(new GradientDrawable(GradientDrawable.Orientation.LEFT_RIGHT, new int[] { FONDO, FONDO & 0x00FFFFFF }));
+        FrameLayout.LayoutParams lv = new FrameLayout.LayoutParams(arte / 6, LLENO, Gravity.RIGHT); lv.rightMargin = arte - arte / 6;
+        raiz.addView(velo, lv);
+        if (arte < alto) for (int k = 0; k < 2; k++) {   /* pantallas menos alargadas: la portada entera, fundida también arriba y abajo */
+            View x = new View(this);
+            x.setBackground(new GradientDrawable(k == 0 ? GradientDrawable.Orientation.TOP_BOTTOM : GradientDrawable.Orientation.BOTTOM_TOP, new int[] { FONDO, FONDO & 0x00FFFFFF }));
+            FrameLayout.LayoutParams l = new FrameLayout.LayoutParams(arte, arte / 9, Gravity.RIGHT | (k == 0 ? Gravity.TOP : Gravity.BOTTOM));
+            l.topMargin = l.bottomMargin = (alto - arte) / 2; raiz.addView(x, l);
+        }
+
+        LinearLayout v = caja(LinearLayout.VERTICAL);
+        FrameLayout marco = new FrameLayout(this);
+        marco.addView(v, new FrameLayout.LayoutParams(LLENO, LLENO));
+        FrameLayout.LayoutParams lm = new FrameLayout.LayoutParams(LLENO, LLENO); lm.rightMargin = arte - dp(20);
+        raiz.addView(marco, lm);
+        margenes(marco, alto < dp(360) ? 14 : 26);
+
+        LinearLayout est = caja(LinearLayout.HORIZONTAL); est.setGravity(Gravity.CENTER_VERTICAL);
+        int col = !todoBien ? MAL : porPreparar ? AVISO : OK;
+        LinearLayout.LayoutParams li = lp(dp(18), dp(18), 0); li.rightMargin = dp(7);
+        est.addView(icono(todoBien && !porPreparar ? R.drawable.ic_bien : R.drawable.ic_mal, col), li);
+        TextView te = texto(!permiso() ? t("Falta un permiso", "Permission needed") : !todoBien ? t("Faltan archivos del juego", "Game files missing")
+                            : porPreparar ? t("Se preparará al tocar JUGAR", "Will be prepared when you tap PLAY") : t("Juego listo", "Game ready"), 13, col, 600);
+        est.addView(te);
+        TextView ve = texto(t("Versión ", "Version ") + Actualizacion.instalada(this), 13, GRIS, 400); ve.setPadding(dp(10), 0, 0, 0);
+        est.addView(ve);
+        v.addView(est);
+
+        if (todoBien) {
+            TextView h = titulo("MLB 15 The Show", 40, true); h.setMaxLines(1);
+            h.setAutoSizeTextTypeUniformWithConfiguration(24, 40, 1, TypedValue.COMPLEX_UNIT_SP);
+            LinearLayout.LayoutParams lh = lp(LLENO, dp(48), 0); lh.topMargin = dp(16); h.setGravity(Gravity.CENTER_VERTICAL);
+            v.addView(h, lh);
+            TextView s = texto(t("Port nativo para Android", "Native Android port"), 15, GRIS, 400);
+            v.addView(s);
+        } else {
+            ScrollView sv = new ScrollView(this);
+            LinearLayout d = caja(LinearLayout.VERTICAL);
+            TextView x = texto(textoEstado, 13, TEXTO, 400); x.setLineSpacing(dp(2), 1); d.addView(x);
+            if (faltaEboot && permiso()) { LinearLayout.LayoutParams l = lp(JUSTO, dp(38), 0); l.topMargin = dp(8); d.addView(botonEboot(), l); }
+            sv.addView(d);
+            LinearLayout.LayoutParams l = lp(LLENO, 0, 1); l.topMargin = dp(10);
+            v.addView(sv, l);
+        }
+        LinearLayout.LayoutParams lj = lp(LLENO, dp(todoBien ? 66 : 54), 0); lj.topMargin = dp(todoBien ? 20 : 10);
+        View j = botonJugar(todoBien ? 27 : 23, todoBien ? 22 : 18);
+        v.addView(j, lj);
+        if (todoBien) v.addView(new View(this), lp(LLENO, 0, 1));
+
+        LinearLayout f = caja(LinearLayout.HORIZONTAL);
+        String[] n = { t("Gráficos", "Graphics"), t("Controles", "Controls"), t("Multijugador", "Multiplayer"), t("Ajustes", "Settings") };
+        int[] ic = { R.drawable.ic_graficos, R.drawable.ic_controles, R.drawable.ic_multi, R.drawable.ic_ajustes };
+        for (int i = 0; i < 4; i++) {
+            final int k = i + 1;
+            LinearLayout c = caja(LinearLayout.VERTICAL); c.setGravity(Gravity.CENTER); c.setBackground(tocable(PANEL, PANEL2, 12));
+            c.setClickable(true); c.setFocusable(true); c.setOnClickListener(x -> ir(k)); c.setContentDescription(n[i]);
+            c.addView(icono(ic[i], 0xFF8FB8FF), lp(dp(24), dp(24), 0));
+            TextView x = texto(n[i], 14, TEXTO, 500); x.setMaxLines(1); x.setGravity(Gravity.CENTER);
+            x.setAutoSizeTextTypeUniformWithConfiguration(8, ancho < dp(760) ? 11 : 14, 1, TypedValue.COMPLEX_UNIT_SP);
+            LinearLayout.LayoutParams lx = lp(LLENO, dp(20), 0); lx.topMargin = dp(8); lx.leftMargin = lx.rightMargin = dp(4);
+            c.addView(x, lx);
+            LinearLayout.LayoutParams l = lp(0, dp(todoBien ? 80 : 72), 1); if (i > 0) l.leftMargin = dp(8);
+            f.addView(c, l);
+        }
+        LinearLayout.LayoutParams lf = lp(LLENO, JUSTO, 0); lf.topMargin = dp(10);
+        v.addView(f, lf);
+    }
+
+    private View cabecera() {
+        LinearLayout h = caja(LinearLayout.HORIZONTAL); h.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView atras = icono(R.drawable.ic_volver, TEXTO); atras.setPadding(dp(10), dp(10), dp(10), dp(10));
+        atras.setBackground(tocable(FONDO, PANEL, 12)); atras.setClickable(true); atras.setFocusable(true);
+        atras.setContentDescription(t("Volver", "Back")); atras.setOnClickListener(v -> ir(INICIO));
+        LinearLayout.LayoutParams la = lp(dp(44), dp(44), 0); la.leftMargin = -dp(12); la.rightMargin = dp(8);
+        h.addView(atras, la);
+        String s = pagina == GRAFICOS ? t("Gráficos", "Graphics") : pagina == CONTROLES ? t("Controles", "Controls") : pagina == MULTI ? t("Multijugador", "Multiplayer") : t("Ajustes", "Settings");
+        h.addView(titulo(s, 23, false), lp(0, JUSTO, 1));
+        if (pagina != MULTI) h.addView(botonJugar(17, 14), lp(JUSTO, dp(40), 0));   /* en Multijugador se empieza con Crear sala o Unirse */
+        return h;
+    }
+
+    private void graficos(LinearLayout c, LinearLayout fuera) {
+        LinearLayout cols = caja(LinearLayout.HORIZONTAL), a = caja(LinearLayout.VERTICAL), b = caja(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams la = lp(0, JUSTO, 59); la.rightMargin = dp(36);
+        cols.addView(a, la); cols.addView(b, lp(0, JUSTO, 41));
+        c.addView(cols);
+        a.addView(opcion(t("Resolución", "Resolution"), new String[] { "x1", t("x1,5", "x1.5"), "x2" }, res, i -> res = i,
+            t("x1 se ve como en la Vita y calienta menos. x2 es la más nítida, pero la que más calienta.", "x1 looks like the Vita and runs cooler. x2 is the sharpest, but also the hottest.")));
+        a.addView(opcion("FPS", new String[] { "30", t("Máximos", "Maximum") }, fps == 60 ? 1 : 0, i -> fps = i == 1 ? 60 : 30,
+            t("30 va más fresco y gasta menos batería. Máximos da todos los que pueda el teléfono, hasta 60, y calienta más.", "30 runs cooler and saves battery. Maximum gives as many as the phone can, up to 60, and runs hotter.")));
+        a.addView(opcion(t("Pantalla", "Screen"), new String[] { "16:9", t("Panorámica", "Widescreen") }, pano, i -> pano = i,
+            t("Panorámica llena la pantalla durante el partido y enseña más campo a los lados, sin estirar. Los menús siguen en 16:9.", "Widescreen fills the screen during the game and shows more of the field at the sides, without stretching. Menus stay in 16:9.")));
+        a.addView(opcion(t("Público", "Crowd"), new String[] { "No", t("Cartón", "Cardboard"), t("Completo", "Full") }, publico, i -> publico = i,
+            t("Cartón casi no gasta. Completo es como en la Vita, con más calor y batería.", "Cardboard costs almost nothing. Full is like the Vita, with more heat and battery use.")));
+        b.addView(interruptor(t("Suavizado de bordes", "Edge smoothing"), suavizado, v -> suavizado = v, t("Quita los dientes de sierra. Apagarlo ayuda a tener más FPS.", "Smooths jagged edges. Turning it off helps get more FPS.")));
+        b.addView(interruptor(t("Sombras de jugadores", "Player shadows"), sombras, v -> sombras = v, t("Dibuja la sombra de cada jugador en el campo.", "Draws each player's shadow on the field.")));
+        b.addView(interruptor(t("Jugadores en alta calidad", "High quality players"), jugAlta, v -> jugAlta = v, t("Jugadores con más detalle. Gasta algo más.", "More detailed players. Uses a bit more power.")));
+        b.addView(interruptor(t("Mostrar FPS", "Show FPS"), verFps, v -> verFps = v, t("Enseña los fotogramas por segundo mientras juegas.", "Shows frames per second while you play.")));
+        b.addView(interruptor(t("Mostrar temperatura", "Show temperature"), verTemp, v -> verTemp = v, t("Enseña la temperatura del teléfono mientras juegas.", "Shows the phone temperature while you play.")));
+        View raya = new View(this); raya.setBackgroundColor(LINEA); fuera.addView(raya, lp(LLENO, Math.max(1, dp(1)), 0));
+        nota = texto(t("Toca una opción para ver qué hace. Los cambios se aplican al iniciar el juego.", "Tap an option to see what it does. Changes apply when the game starts."), 13, GRIS, 400);
+        nota.setGravity(Gravity.CENTER_VERTICAL); nota.setMaxLines(2);
+        fuera.addView(nota, lp(LLENO, dp(52), 0));
+    }
+
+    private void controles(LinearLayout c) {
+        LinearLayout cols = caja(LinearLayout.HORIZONTAL), a = caja(LinearLayout.VERTICAL), b = caja(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams la = lp(0, JUSTO, 41); la.rightMargin = dp(36);
+        cols.addView(a, la); cols.addView(b, lp(0, JUSTO, 59));
+        c.addView(cols);
+        /* muestra: el mando de verdad (MandoEnPantalla) en pequeño, con la forma de esta pantalla */
+        android.graphics.Point pt = new android.graphics.Point(); getWindowManager().getDefaultDisplay().getRealSize(pt);
+        final float forma = Math.max(pt.x, pt.y) / (float) Math.min(pt.x, pt.y);
+        FrameLayout marco = new FrameLayout(this) {
+            @Override protected void onMeasure(int w, int h) { int an = MeasureSpec.getSize(w); super.onMeasure(w, MeasureSpec.makeMeasureSpec(Math.round(an / forma), MeasureSpec.EXACTLY)); }
+        };
+        marco.setBackground(fondo(0xFF2B6B3C, 14)); marco.setClipToOutline(true);
+        final MandoEnPantalla m = new MandoEnPantalla(this); m.muestra();
+        marco.addView(m, new FrameLayout.LayoutParams(LLENO, LLENO));
+        final Runnable ver = () -> m.config(botones, tamBotones / 100f, opacidad / 100f);
+        ver.run();
+        a.addView(interruptor(t("Botones en pantalla", "On-screen buttons"), botones, v -> { botones = v; ver.run(); }, null));
+        a.addView(deslizador(t("Tamaño", "Size"), 70, 140, tamBotones, v -> { tamBotones = v; ver.run(); }));
+        a.addView(deslizador(t("Opacidad", "Opacity"), 20, 100, opacidad, v -> { opacidad = v; ver.run(); }));
+        TextView n = texto(t("También sirve un mando Bluetooth. En el partido, el botón redondo de arriba oculta o muestra los botones, y tocar fuera de ellos es la pantalla táctil de la Vita.",
+                             "A Bluetooth controller also works. During the game, the round button at the top hides or shows the buttons, and touching outside them is the Vita touch screen."), 13, GRIS, 400);
+        n.setPadding(0, dp(14), 0, 0); a.addView(n);
+        LinearLayout.LayoutParams lm = lp(LLENO, JUSTO, 0); lm.topMargin = dp(6); b.addView(marco, lm);
+        TextView pie = texto(t("Así se verán en el partido", "This is how they will look in the game"), 13, GRIS, 400);
+        pie.setGravity(Gravity.CENTER); pie.setPadding(0, dp(10), 0, 0); b.addView(pie, lp(LLENO, JUSTO, 0));
+    }
+
+    /* Multijugador en la misma wifi (docs/MULTIJUGADOR.md): el juego trae un modo de conexión directa por IP
+     * (olHost / olConnect=). Crear sala = anfitrión; Unirse = conectar al código del amigo. */
+    private void multi(LinearLayout c) {
+        final String ip = ipWifi();
+        LinearLayout cols = caja(LinearLayout.HORIZONTAL);
+        LinearLayout a = caja(LinearLayout.VERTICAL), b = caja(LinearLayout.VERTICAL);
+        for (LinearLayout x : new LinearLayout[] { a, b }) { x.setPadding(dp(18), dp(16), dp(18), dp(18)); x.setBackground(fondo(PANEL, 14)); }
+        LinearLayout.LayoutParams lb = lp(0, LLENO, 1); lb.leftMargin = dp(16);
+        cols.addView(a, lp(0, LLENO, 1)); cols.addView(b, lb);
+        c.addView(cols, lp(LLENO, JUSTO, 0));
+
+        a.addView(texto(t("Crear sala", "Create room"), 17, TEXTO, 600));
+        a.addView(texto(ip == null ? t("Conéctate a una wifi para tener tu código.", "Connect to Wi-Fi to get your code.") : t("Dale este código a tu amigo.", "Give this code to your friend."), 13, ip == null ? MAL : GRIS, 400));
+        TextView cod = titulo(ip == null ? "—" : codigoDe(ip), 40, false); cod.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout.LayoutParams lc = lp(LLENO, dp(50), 0); lc.topMargin = dp(12); lc.bottomMargin = dp(14);
+        a.addView(cod, lc);
+        a.addView(boton(t("Crear sala", "Create room"), ACENTO, 0xFF1F5FD0, v -> empezar("host")), lp(LLENO, dp(46), 0));
+
+        b.addView(texto(t("Unirse a una sala", "Join a room"), 17, TEXTO, 600));
+        b.addView(texto(t("Escribe el código de tu amigo.", "Type your friend's code."), 13, GRIS, 400));
+        final EditText e = new EditText(this);
+        e.setHint(t("Código, por ejemplo 1.23", "Code, for example 1.23")); e.setTextColor(TEXTO); e.setHintTextColor(0xFF7F93BF); e.setTextSize(17);
+        e.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL); e.setSingleLine(true);
+        e.setKeyListener(android.text.method.DigitsKeyListener.getInstance("0123456789."));   /* deja escribir también una IP entera */
+        GradientDrawable fe = fondo(FONDO, 10); fe.setStroke(dp(1), 0xFF38558F); e.setBackground(fe); e.setPadding(dp(14), 0, dp(14), 0);
+        e.setText(ini.get("multijugador", "ultimo_codigo", ""));
+        LinearLayout.LayoutParams le = lp(LLENO, dp(50), 0); le.topMargin = dp(12); le.bottomMargin = dp(14);
+        b.addView(e, le);
+        b.addView(boton(t("Unirse", "Join"), PANEL2, 0xFF26478F, v -> {
+            String s = e.getText().toString().trim(), destino = ipDeCodigo(s, ipWifi());
+            if (destino == null) { Toast.makeText(this, t("Código no válido (son números como 1.23)", "Invalid code (numbers like 1.23)"), Toast.LENGTH_LONG).show(); return; }
+            ini.set("multijugador", "ultimo_codigo", s);
+            empezar(destino);
+        }), lp(LLENO, dp(46), 0));
+
+        String ex = t("Experimental.", "Experimental.");
+        SpannableString s = new SpannableString(ex + t(" Los dos teléfonos tienen que estar en la misma wifi y con la misma versión de la app. El partido puede cortarse o desincronizarse. Se juega en Exhibición y quien crea la sala juega en casa.",
+            " Both phones must be on the same Wi-Fi and have the same app version. The game may drop or go out of sync. Play in Exhibition; the room creator plays at home."));
+        s.setSpan(new ForegroundColorSpan(AVISO), 0, ex.length(), 0);
+        TextView av = texto("", 13, GRIS, 400); av.setText(s); av.setPadding(0, dp(12), 0, 0);
+        c.addView(av);
+    }
+
+    private void ajustes(LinearLayout c) {
+        c.addView(filaAjuste(t("Idioma / Language", "Language / Idioma"), null, 0, segmento(new String[] { "Español", "English" }, en ? 1 : 0, i -> {
+            ini.set("android", "idioma", i == 1 ? "en" : "es");
+            guardar(); en = i == 1; comprobar(); pintar();
+        }, null), dp(250)));
+        View d = faltaEboot && permiso() ? botonEboot() : icono(todoBien ? R.drawable.ic_bien : R.drawable.ic_mal, todoBien ? OK : MAL);
+        c.addView(filaAjuste(t("Archivos del juego", "Game files"), textoEstado, todoBien ? OK : MAL, d, faltaEboot && permiso() ? JUSTO : dp(24)));
+        c.addView(filaAjuste(t("Valores por defecto", "Defaults"), t("Deja todas las opciones como venían", "Puts every option back to how it came"), GRIS,
+            boton(t("Restaurar", "Restore"), PANEL2, 0xFF26478F, v -> new AlertDialog.Builder(this)
+                .setMessage(t("¿Volver a los valores por defecto?", "Go back to the default options?"))
+                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                .setPositiveButton(t("Restaurar", "Restore"), (q, w) -> {
+                    res = 1; fps = 30; verFps = false; verTemp = true; pano = 0; suavizado = true; sombras = true; jugAlta = true; publico = 0;
+                    botones = true; tamBotones = 100; opacidad = 80;
+                    if (guardar()) Toast.makeText(this, t("Opciones restauradas", "Options restored"), Toast.LENGTH_SHORT).show();
+                    pintar();
+                }).show()), dp(150)));
+        c.addView(filaAjuste(t("Versión", "Version"), null, 0, texto(Actualizacion.instalada(this), 15, GRIS, 400), JUSTO));
+        c.getChildAt(c.getChildCount() - 1).setBackground(null);
+    }
+    private View filaAjuste(String tit, String sub, int colSub, View der, int ancho) {
+        LinearLayout f = caja(LinearLayout.HORIZONTAL); f.setGravity(Gravity.CENTER_VERTICAL); f.setMinimumHeight(dp(64)); f.setPadding(0, dp(8), 0, dp(8));
+        GradientDrawable g = new GradientDrawable(); g.setColor(LINEA);
+        LayerDrawable l = new LayerDrawable(new Drawable[] { g }); l.setLayerHeight(0, Math.max(1, dp(1))); l.setLayerGravity(0, Gravity.BOTTOM); f.setBackground(l);
+        LinearLayout x = caja(LinearLayout.VERTICAL); x.addView(texto(tit, 15, TEXTO, 400));
+        if (sub != null) { TextView s = texto(sub, 13, colSub, 400); s.setPadding(0, dp(2), dp(16), 0); x.addView(s); }
+        f.addView(x, lp(0, JUSTO, 1));
+        f.addView(der, lp(ancho, der instanceof Button ? dp(42) : der instanceof ImageView ? dp(24) : JUSTO, 0));
+        return f;
+    }
+    /* elegir el eboot.bin descifrado (p. ej. el de Vita3K) con el selector de archivos de Android */
+    private Button botonEboot() {
+        return boton(t("Elegir eboot.bin", "Choose eboot.bin"), ACENTO, 0xFF1F5FD0, v -> {
             Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
             i.addCategory(Intent.CATEGORY_OPENABLE);
             i.setType("*/*");
             try { startActivityForResult(i, ELEGIR_EBOOT); }
             catch (Exception e) { Toast.makeText(this, e.toString(), Toast.LENGTH_LONG).show(); }
         });
-        LinearLayout.LayoutParams lpB = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-        lpB.topMargin = dp(8);
-        raiz.addView(botonEboot, lpB);
-        comprobar();
-
-        /* dos columnas */
-        LinearLayout cols = new LinearLayout(this); cols.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout c1 = panel(), c2 = panel();
-        LinearLayout.LayoutParams lc = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        lc.topMargin = dp(14); lc.rightMargin = dp(7);
-        LinearLayout.LayoutParams lc2 = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
-        lc2.topMargin = dp(14); lc2.leftMargin = dp(7);
-        cols.addView(c1, lc); cols.addView(c2, lc2);
-        raiz.addView(cols);
-
-        c1.addView(segmento("Idioma / Language", new String[] { "Español", "English" }, en ? 1 : 0, i -> {
-            ini.set("android", "idioma", i == 1 ? "en" : "es");
-            if (guardar()) construir();
-        }, null));
-        TextView gr = texto(t("Gráficos", "Graphics"), 17, TEXTO, true); gr.setPadding(0, dp(16), 0, 0);
-        c1.addView(gr);
-        c1.addView(segmento(t("Resolución interna", "Internal resolution"), new String[] { "x1", "x1,5", "x2" }, res, i -> res = i,
-                            t("x1 = como la Vita (recomendado). x1,5 = algo más nítido y calienta un poco más. x2 = lo más nítido, pero la GPU trabaja el doble y calienta más.", "x1 = like the Vita (recommended). x1.5 = a bit sharper, slightly warmer. x2 = sharpest, but the GPU works twice as hard and gets hotter.")));
-        c1.addView(segmento(t("Fotogramas por segundo", "Frames per second"), new String[] { "30", t("Máximos (hasta 60)", "Maximum (up to 60)") }, fps == 60 ? 1 : 0, i -> fps = i == 1 ? 60 : 30,
-                            t("30 = como la Vita, más fresco y con más batería. Máximos = todos los que dé el teléfono; suben y bajan según el calor. Calienta y gasta más. Mejor con x1 y sin suavizado.", "30 = like the Vita, cooler and longer battery. Maximum = as many as the phone can give; it goes up and down with heat. Runs hotter and uses more battery. Best with x1 and no edge smoothing.")));
-        c1.addView(deslizador(t("Brillo", "Brightness"), 50, 120, brillo, "%", v -> brillo = v));
-        c1.addView(deslizador(t("Nitidez", "Sharpness"), 0, 100, nitidez, "%", v -> nitidez = v));
-        c1.addView(deslizador(t("Ampliar imagen (recorta arriba y abajo)", "Zoom image (crops top and bottom)"), 100, 125, zoom, "%", v -> zoom = v));
-        c1.addView(interruptor(t("Suavizado de bordes (FXAA)", "Edge smoothing (FXAA)"), suavizado, v -> suavizado = v));
-        c1.addView(interruptor(t("Sombras de los jugadores", "Player shadows"), sombras, v -> sombras = v));
-        c1.addView(interruptor(t("Jugadores en alta calidad", "High quality players"), jugAlta, v -> jugAlta = v));
-        c1.addView(interruptor(t("Mostrar FPS", "Show FPS"), verFps, v -> verFps = v));
-        c1.addView(interruptor(t("Mostrar temperatura del teléfono", "Show phone temperature"), verTemp, v -> verTemp = v));
-        c1.addView(segmento(t("Público en las gradas", "Crowd in the stands"), new String[] { "No", t("Cartón", "Cardboard"), t("Completo", "Full") }, publico, i -> publico = i,
-                            t("Cartón = público que se mueve poco y casi no gasta. Completo = como en la Vita, más calor y batería.", "Cardboard = crowd that barely moves and costs almost nothing. Full = like the Vita, more heat and battery.")));
-
-        c2.addView(texto(t("Botones en pantalla", "On-screen buttons"), 17, TEXTO, true));
-        c2.addView(interruptor(t("Mostrar los botones al empezar", "Show buttons at start"), botones, v -> botones = v));
-        c2.addView(deslizador(t("Tamaño", "Size"), 70, 140, tamBotones, "%", v -> tamBotones = v));
-        c2.addView(deslizador(t("Opacidad", "Opacity"), 20, 100, opacidad, "%", v -> opacidad = v));
-        TextView ayuda = texto(t("Durante el juego, el botón ◐ de arriba oculta o muestra los botones. Tocar fuera de los botones ", "During the game, the ◐ button at the top hides or shows the buttons. Touching outside the buttons ")
-                               + t("es la pantalla táctil de la Vita. También sirve un mando Bluetooth.", "is the Vita touch screen. A Bluetooth controller also works."), 12, GRIS, false);
-        ayuda.setPadding(0, dp(10), 0, 0);
-        c2.addView(ayuda);
-
-        Button rest = new Button(this);
-        rest.setText(t("Valores por defecto", "Defaults")); rest.setTextColor(TEXTO); rest.setAllCaps(false);
-        rest.setBackground(fondo(Color.rgb(48, 52, 64), 10));
-        LinearLayout.LayoutParams lr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lr.topMargin = dp(16);
-        rest.setOnClickListener(v -> {
-            res = 1; fps = 30; verFps = false; verTemp = true; brillo = 85; nitidez = 35; zoom = 100; suavizado = true; sombras = true; jugAlta = true; publico = 0;
-            botones = true; tamBotones = 100; opacidad = 80;
-            if (guardar()) construir();
-        });
-        c2.addView(rest, lr);
-
-        /* Multijugador en la misma wifi (docs/MULTIJUGADOR.md): el juego trae un modo de conexión directa por IP
-         * (olHost / olConnect=). Crear sala = anfitrión; Unirse = conectar al código del amigo. */
-        LinearLayout c3 = panel();
-        LinearLayout.LayoutParams lc3 = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lc3.topMargin = dp(16);
-        c2.addView(c3, lc3);
-        c3.addView(texto(t("Multijugador (misma wifi)", "Multiplayer (same Wi-Fi)"), 17, TEXTO, true));
-        TextView exp = texto(t("EXPERIMENTAL", "EXPERIMENTAL"), 12, Color.rgb(250, 190, 60), true);
-        exp.setPadding(0, dp(2), 0, 0);
-        c3.addView(exp);
-        TextView exa = texto(t("Todavía en pruebas: el partido puede cortarse o desincronizarse. Los dos teléfonos con la misma versión de la app.", "Still being tested: the game may drop or go out of sync. Both phones need the same app version."), 12, Color.rgb(250, 190, 60), false);
-        c3.addView(exa);
-        String ip = ipWifi();
-        c3.addView(texto(ip == null ? t("Conéctate a una wifi para jugar con otro teléfono.", "Connect to Wi-Fi to play with another phone.") :
-                         t("Tu código de sala: ", "Your room code: ") + codigoDe(ip), 14, ip == null ? MAL : OK, false));
-        TextView am = texto(t("Los dos en la misma wifi. Uno toca «Crear sala» y el otro escribe su código y toca «Unirse». ", "Both on the same Wi-Fi. One taps \"Create room\" and the other types that code and taps \"Join\". ")
-                            + t("Al empezar una Exhibición el partido es entre los dos (el que crea la sala juega en casa).", "When an Exhibition starts, the game is between you two (the room creator plays at home)."), 12, GRIS, false);
-        am.setPadding(0, dp(6), 0, 0);
-        c3.addView(am);
-        Button crear = new Button(this);
-        crear.setText(t("Crear sala", "Create room")); crear.setTextColor(Color.WHITE); crear.setAllCaps(false);
-        crear.setBackground(fondo(ACENTO, 10));
-        LinearLayout.LayoutParams lcr = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(44));
-        lcr.topMargin = dp(10);
-        crear.setOnClickListener(v -> empezar("host"));
-        c3.addView(crear, lcr);
-        LinearLayout fila = new LinearLayout(this); fila.setOrientation(LinearLayout.HORIZONTAL);
-        final EditText cod = new EditText(this);
-        cod.setHint(t("Código del amigo", "Friend's code")); cod.setTextColor(TEXTO); cod.setHintTextColor(GRIS);
-        cod.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL); cod.setSingleLine(true);
-        cod.setText(ini.get("multijugador", "ultimo_codigo", ""));
-        fila.addView(cod, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        Button unir = new Button(this);
-        unir.setText(t("Unirse", "Join")); unir.setTextColor(TEXTO); unir.setAllCaps(false);
-        unir.setBackground(fondo(Color.rgb(48, 52, 64), 10));
-        unir.setOnClickListener(v -> {
-            String destino = ipDeCodigo(cod.getText().toString().trim(), ipWifi());
-            if (destino == null) { Toast.makeText(this, t("Código no válido (son números como 1.23)", "Invalid code (numbers like 1.23)"), Toast.LENGTH_LONG).show(); return; }
-            ini.set("multijugador", "ultimo_codigo", cod.getText().toString().trim());
-            empezar(destino);
-        });
-        LinearLayout.LayoutParams lu = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(44));
-        lu.leftMargin = dp(8);
-        fila.addView(unir, lu);
-        LinearLayout.LayoutParams lf = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        lf.topMargin = dp(8);
-        c3.addView(fila, lf);
-
-        setContentView(sv);
-    }
-
-    private LinearLayout panel() {
-        LinearLayout p = new LinearLayout(this);
-        p.setOrientation(LinearLayout.VERTICAL);
-        p.setPadding(dp(16), dp(14), dp(16), dp(16));
-        p.setBackground(fondo(PANEL, 12));
-        return p;
     }
 
     interface AlElegir { void elegido(int i); }
     interface AlCambiar { void valor(int v); }
     interface AlMarcar { void marcado(boolean v); }
+    private void explica(String s) { if (nota != null && s != null) nota.setText(s); }
 
-    private View segmento(String titulo, String[] ops, int sel, AlElegir f, String nota) {
-        LinearLayout v = new LinearLayout(this); v.setOrientation(LinearLayout.VERTICAL); v.setPadding(0, dp(12), 0, 0);
-        v.addView(texto(titulo, 14, TEXTO, false));
-        LinearLayout fila = new LinearLayout(this); fila.setOrientation(LinearLayout.HORIZONTAL); fila.setPadding(0, dp(6), 0, 0);
+    private View opcion(String tit, String[] ops, int sel, AlElegir f, String ayuda) {
+        LinearLayout v = caja(LinearLayout.HORIZONTAL); v.setGravity(Gravity.CENTER_VERTICAL);
+        v.addView(texto(tit, 15, TEXTO, 400), lp(dp(100), JUSTO, 0));
+        v.addView(segmento(ops, sel, f, ayuda), lp(0, JUSTO, 1));
+        LinearLayout.LayoutParams l = lp(LLENO, dp(54), 0); v.setLayoutParams(l);
+        return v;
+    }
+    private View segmento(String[] ops, int sel, AlElegir f, String ayuda) {
+        LinearLayout fila = caja(LinearLayout.HORIZONTAL); fila.setBackground(fondo(PANEL, 10)); fila.setPadding(dp(3), dp(3), dp(3), dp(3));
         final Button[] bs = new Button[ops.length];
         for (int i = 0; i < ops.length; i++) {
             final int k = i;
-            Button b = new Button(this);
-            b.setText(ops[i]); b.setAllCaps(false); b.setTextSize(15); b.setMinHeight(dp(40)); b.setMinimumHeight(dp(40));
-            b.setOnClickListener(x -> { f.elegido(k); for (int j = 0; j < bs.length; j++) pinta(bs[j], j == k); });
+            Button b = boton(ops[i], PANEL, PANEL2, null); b.setTextSize(14); b.setPadding(dp(4), 0, dp(4), 0); b.setMaxLines(1);
+            b.setOnClickListener(x -> { cambios = true; for (int j = 0; j < bs.length; j++) pinta(bs[j], j == k); explica(ayuda); f.elegido(k); });
             bs[i] = b; pinta(b, i == sel);
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, dp(42), 1);
-            if (i > 0) lp.leftMargin = dp(6);
-            fila.addView(b, lp);
+            fila.addView(b, lp(0, dp(38), 1));
         }
-        v.addView(fila);
-        if (nota != null) { TextView n = texto(nota, 11, GRIS, false); n.setPadding(0, dp(4), 0, 0); v.addView(n); }
-        return v;
+        return fila;
     }
     private void pinta(Button b, boolean on) {
-        b.setBackground(fondo(on ? ACENTO : Color.rgb(48, 52, 64), 8));
-        b.setTextColor(on ? Color.WHITE : TEXTO);
+        b.setBackground(tocable(on ? ACENTO : PANEL, on ? ACENTO : PANEL2, 8));
+        b.setTextColor(on ? Color.WHITE : GRIS); b.setTypeface(letra(false, on ? 600 : 400, false)); b.setSelected(on);
     }
-    private View deslizador(String titulo, int min, int max, int val, String unidad, AlCambiar f) {
-        LinearLayout v = new LinearLayout(this); v.setOrientation(LinearLayout.VERTICAL); v.setPadding(0, dp(12), 0, 0);
-        TextView t = texto(titulo + ": " + val + unidad, 14, TEXTO, false);
-        v.addView(t);
+    private View deslizador(String tit, int min, int max, int val, AlCambiar f) {
+        LinearLayout v = caja(LinearLayout.VERTICAL); v.setPadding(0, dp(10), 0, 0);
+        LinearLayout h = caja(LinearLayout.HORIZONTAL);
+        h.addView(texto(tit, 15, TEXTO, 400), lp(0, JUSTO, 1));
+        final TextView n = texto(val + " %", 15, TEXTO, 400); h.addView(n);
+        v.addView(h);
         SeekBar s = new SeekBar(this);
-        s.setMax(max - min); s.setProgress(val - min);
+        s.setMax(max - min); s.setProgress(val - min); s.setContentDescription(tit);
+        s.setProgressTintList(ColorStateList.valueOf(ACENTO)); s.setProgressBackgroundTintList(ColorStateList.valueOf(0xFF6F8AC4));
+        GradientDrawable g = new GradientDrawable(); g.setShape(GradientDrawable.OVAL); g.setColor(Color.WHITE); g.setSize(dp(22), dp(22));
+        s.setThumb(g); s.setSplitTrack(false); s.setPadding(dp(11), 0, dp(11), 0);
         s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar sb, int p, boolean u) { f.valor(p + min); t.setText(titulo + ": " + (p + min) + unidad); }
+            public void onProgressChanged(SeekBar sb, int p, boolean u) { cambios = true; f.valor(p + min); n.setText((p + min) + " %"); }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {}
         });
-        v.addView(s);
+        v.addView(s, lp(LLENO, dp(34), 0));
         return v;
     }
-    private View interruptor(String titulo, boolean val, AlMarcar f) {
+    private View interruptor(String tit, boolean val, AlMarcar f, String ayuda) {
         Switch s = new Switch(this);
-        s.setText(titulo); s.setTextColor(TEXTO); s.setTextSize(14); s.setChecked(val);
-        s.setPadding(0, dp(10), 0, 0);
-        s.setOnCheckedChangeListener((x, c) -> f.marcado(c));
+        s.setText(tit); s.setTextColor(TEXTO); s.setTextSize(15); s.setTypeface(letra(false, 400, false)); s.setChecked(val); s.setShowText(false);
+        StateListDrawable pista = new StateListDrawable();
+        pista.addState(new int[] { android.R.attr.state_checked }, fondo(ACENTO, 13)); pista.addState(new int[0], fondo(0xFF2A3F70, 13));
+        GradientDrawable bola = new GradientDrawable(); bola.setShape(GradientDrawable.OVAL); bola.setColor(Color.WHITE); bola.setSize(dp(26), dp(26)); bola.setStroke(dp(6), Color.TRANSPARENT);   /* borde transparente: aire de 3 dp */
+        s.setTrackDrawable(pista); s.setThumbDrawable(bola); s.setSwitchMinWidth(dp(46));
+        s.setTrackTintList(null); s.setThumbTintList(null);
+        s.setOnCheckedChangeListener((x, c) -> { cambios = true; explica(ayuda); f.marcado(c); });
+        s.setLayoutParams(lp(LLENO, dp(43), 0));
         return s;
     }
 
@@ -345,18 +525,17 @@ public class OpcionesActivity extends Activity {
     /* Comprueba lo que necesita el juego en la carpeta ProjectBaseball (igual que launcher_android.c). */
     /* Un error al comprobar (p. ej. una carpeta rara en otro móvil) no debe cerrar la app: se enseña y ya. */
     private boolean comprobar() {
-        try { return comprobar0(); }
+        porPreparar = faltaEboot = false;
+        try { return todoBien = comprobar0(); }
         catch (Throwable e) {
             android.util.Log.e("ProjectBaseball", "comprobar", e);
-            estado.setText(t("✗ Error al comprobar los archivos: ", "✗ Error checking the files: ") + e);
-            estado.setTextColor(MAL);
-            return false;
+            textoEstado = t("✗ Error al comprobar los archivos: ", "✗ Error checking the files: ") + e;
+            return todoBien = false;
         }
     }
     private boolean comprobar0() {
         if (!permiso()) {
-            estado.setText(t("✗ Falta el permiso «Acceso a todos los archivos» (toca JUGAR para darlo).", "✗ Missing \"All files access\" permission (tap PLAY to grant it)."));
-            estado.setTextColor(MAL);
+            textoEstado = t("Toca JUGAR para darle a la app «Acceso a todos los archivos». Lo necesita para leer la carpeta ProjectBaseball.", "Tap PLAY to give the app \"All files access\". It needs it to read the ProjectBaseball folder.");
             return false;
         }
         StringBuilder sb = new StringBuilder();
@@ -406,10 +585,10 @@ public class OpcionesActivity extends Activity {
         sb.append(nota != null && elfOk ? nota : elfOk ? t("     ✓ eboot.elf", "     ✓ eboot.elf")
                   : nota != null ? nota : t("     ✗ falta el eboot: toca «Elegir eboot.bin»", "     ✗ eboot missing: tap \"Choose eboot.bin\""));
         todo &= elfOk;
-        if (botonEboot != null) botonEboot.setVisibility(elfOk ? View.GONE : View.VISIBLE);
+        faltaEboot = !elfOk;
         /* libjuego.so (el juego traducido): si falta o es de otro eboot / otra versión, la app la prepara al tocar JUGAR */
         if (!elfOk) { /* sin eboot no hay nada que preparar todavía */ }
-        else if (PreparacionActivity.faltaPreparar(this))
+        else if (porPreparar = PreparacionActivity.faltaPreparar(this))
             sb.append(t("     ○ el juego se preparará al tocar JUGAR (solo la primera vez)", "     ○ the game will be prepared when you tap PLAY (first time only)"));
         else sb.append(t("     ✓ juego preparado", "     ✓ game prepared"));
         if (!todo && !(arcOk && claro) && Vita3K.instalado(this))
@@ -418,8 +597,7 @@ public class OpcionesActivity extends Activity {
                         "\nVita3K is installed but MLB 15 was not found: if its folder is in Android/data, Android blocks reading it. "
                         + "In Vita3K move the emulator folder to internal storage (e.g. \"Vita3K\") or copy PCSA00511 to ProjectBaseball."));
         if (!todo) sb.append(t("\nTodo va en la memoria interna, carpeta ProjectBaseball (junto a Download, DCIM...).", "\nEverything goes in internal storage, ProjectBaseball folder (next to Download, DCIM...)."));
-        estado.setText(sb.toString());
-        estado.setTextColor(todo ? OK : MAL);
+        textoEstado = sb.toString().replaceAll(" {3,}", todo ? "   " : "\n");
         return todo;
     }
 
@@ -431,9 +609,11 @@ public class OpcionesActivity extends Activity {
         ini.setInt("video", "mostrar_fps", verFps ? 1 : 0);
         ini.setInt("video", "mostrar_temp", verTemp ? 1 : 0);
         ini.setInt("android", "arranque_rapido", 1);   // siempre directo al menú (sin opción en pantalla)
-        ini.setInt("video", "brillo", brillo);
-        ini.setInt("video", "nitidez", nitidez);
-        ini.setInt("video", "zoom", zoom);
+        /* brillo, nitidez y ampliar imagen se quitaron del menú el 2026-12-23: siempre los valores de fábrica */
+        ini.setInt("video", "brillo", 85);
+        ini.setInt("video", "nitidez", 35);
+        ini.setInt("video", "zoom", 100);
+        ini.setInt("video", "panoramico", pano);
         ini.setInt("video", "suavizado", suavizado ? 1 : 0);
         ini.setInt("video", "sombra_jugadores", sombras ? 1 : 0);
         ini.setInt("video", "jugadores_alta", jugAlta ? 1 : 0);
@@ -442,6 +622,7 @@ public class OpcionesActivity extends Activity {
         ini.setInt("pantalla_tactil", "tamano", tamBotones);
         ini.setInt("pantalla_tactil", "opacidad", opacidad);
         boolean ok = ini.guardar();
+        cambios = false;
         if (!ok) Toast.makeText(this, t("No pude guardar ProjectBaseball.ini (¿falta el permiso?)", "Couldn't save ProjectBaseball.ini (missing permission?)"), Toast.LENGTH_LONG).show();
         return ok;
     }
@@ -485,7 +666,8 @@ public class OpcionesActivity extends Activity {
         if (!permiso()) { pedirPermiso(); return; }
         guardar();
         if (!comprobar()) {
-            Toast.makeText(this, t("Faltan archivos del juego: mira el recuadro rojo", "Game files missing: see the red box"), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, t("Faltan archivos del juego", "Game files missing"), Toast.LENGTH_LONG).show();
+            pagina = INICIO; pintar();   /* la portada dice qué falta */
             return;
         }
         if (PreparacionActivity.faltaPreparar(this)) {   /* primero generar libjuego.so dentro del teléfono */

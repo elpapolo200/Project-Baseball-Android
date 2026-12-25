@@ -3,7 +3,7 @@
  *
  * Misma lógica que en PC con su modo «sin ventana»:
  *   - Mensajes y guardado contestan «Sí/OK»; red/PSN «cancelado» (sin conexión).
- *   - Teclado (ImeDialog): devuelve el texto inicial (más adelante: teclado de Android).
+ *   - Teclado (ImeDialog): cuadro con el teclado de Android (ProjectBaseballActivity.abrirTeclado).
  *   - Lista de partidas (SaveDataDialog modo 2): cargar = la partida más reciente; guardar = la ranura
  *     que el juego tiene enfocada (más adelante: lista táctil propia).
  * Estructuras: ver los comentarios de hle_savedialog.c / hle_dialog.c (fuente\port\host). */
@@ -31,18 +31,85 @@
 enum { D_MSG, D_SAVE, D_IME, D_NETCHECK, D_FRIENDS, D_NPMSG, D_PROFILE, D_TROPHY, D_COUNT };
 static volatile int g_status[D_COUNT];
 
-/* --- teclado: se queda el texto inicial --- */
-static uint16_t g_ime_text[512];
+/* --- teclado (SceImeDialogParam: título +0x28, longitud máx. +0x2C, texto inicial +0x30, búfer +0x34; UTF-16) ---
+ * El cuadro se abre sin parar el hilo del juego, que sigue dibujando y pregunta el estado en cada fotograma. */
+#include <jni.h>
+#include <SDL_system.h>
+#define IME_CLOSE 1
+static uint16_t g_ime_title[128], g_ime_text[512];
 static uint32_t g_ime_buf, g_ime_max;
+static uint32_t g_ime_button = IME_ENTER;
+
+static uint32_t gstr16(uint32_t a, uint16_t *out, uint32_t max) {
+    uint32_t i = 0;
+    for (; a && i + 1 < max; i++) { uint16_t c = vita_read16(a + 2 * i); if (!c) break; out[i] = c; }
+    out[i] = 0;
+    return i;
+}
+/* Clase y método estático de la actividad (NULL si no hay). El que llama suelta *cls. */
+static jmethodID ime_metodo(JNIEnv *env, jclass *cls, const char *nombre, const char *firma) {
+    jobject act = env ? (jobject)SDL_AndroidGetActivity() : NULL;
+    if (!act) return NULL;
+    *cls = (*env)->GetObjectClass(env, act);
+    (*env)->DeleteLocalRef(env, act);
+    jmethodID m = (*env)->GetStaticMethodID(env, *cls, nombre, firma);
+    if (!m) { (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, *cls); }
+    return m;
+}
 static void ime_init(uint32_t param) {
     g_ime_buf = vita_read32(param + 0x34);
     g_ime_max = vita_read32(param + 0x2C);
     if (g_ime_max > 500) g_ime_max = 500;
-    uint32_t a = vita_read32(param + 0x30);
-    size_t i = 0;
-    for (; a && i + 1 < 512; i++) { uint16_t c = vita_read16(a + 2 * (uint32_t)i); if (!c) break; g_ime_text[i] = c; }
-    g_ime_text[i] = 0;
-    printf("[dialog] teclado: búfer 0x%08X máx %u (Android: texto inicial)\n", g_ime_buf, g_ime_max);
+    uint32_t nt = gstr16(vita_read32(param + 0x28), g_ime_title, 128), nx = gstr16(vita_read32(param + 0x30), g_ime_text, 512);
+    g_ime_button = IME_ENTER;
+    g_status[D_IME] = ST_FINISHED;                 /* si algo falla: texto inicial, como antes */
+    printf("[dialog] teclado: búfer 0x%08X máx %u\n", g_ime_buf, g_ime_max);
+    if (getenv("MLB15_PAD_GUION")) return;         /* guion de pruebas: nadie escribe */
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jclass cls;
+    jmethodID m = ime_metodo(env, &cls, "abrirTeclado", "(Ljava/lang/String;Ljava/lang/String;I)V");
+    if (!m) { printf("[dialog] teclado: no disponible\n"); return; }
+    jstring t = (*env)->NewString(env, g_ime_title, (jsize)nt), x = (*env)->NewString(env, g_ime_text, (jsize)nx);
+    (*env)->CallStaticVoidMethod(env, cls, m, t, x, (jint)g_ime_max);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); else g_status[D_IME] = ST_RUNNING;
+    (*env)->DeleteLocalRef(env, t); (*env)->DeleteLocalRef(env, x); (*env)->DeleteLocalRef(env, cls);
+}
+/* Mientras está abierto: ¿ha terminado? tecladoEstado: 0 escribiendo, 1 cancelado, 2 aceptado. */
+static void ime_mira(void) {
+    if (g_status[D_IME] != ST_RUNNING) return;
+    JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+    jclass cls;
+    jmethodID m = ime_metodo(env, &cls, "tecladoEstado", "()I");
+    if (!m) { g_status[D_IME] = ST_FINISHED; return; }
+    int e = (*env)->CallStaticIntMethod(env, cls, m);
+    if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); e = 1; }
+    if (e == 2) {
+        jmethodID mt = (*env)->GetStaticMethodID(env, cls, "tecladoTexto", "()Ljava/lang/String;");
+        jstring s = mt ? (jstring)(*env)->CallStaticObjectMethod(env, cls, mt) : NULL;
+        if ((*env)->ExceptionCheck(env)) { (*env)->ExceptionClear(env); s = NULL; }
+        if (s) {
+            jsize n = (*env)->GetStringLength(env, s);
+            if (n > 511) n = 511;
+            (*env)->GetStringRegion(env, s, 0, n, g_ime_text);
+            g_ime_text[n] = 0;
+            (*env)->DeleteLocalRef(env, s);
+        }
+    }
+    (*env)->DeleteLocalRef(env, cls);
+    if (e) {                                       /* cancelado: se queda el texto inicial */
+        g_ime_button = e == 2 ? IME_ENTER : IME_CLOSE;
+        g_status[D_IME] = ST_FINISHED;
+        printf("[dialog] teclado: %s\n", e == 2 ? "aceptado" : "cancelado");
+    }
+}
+static void ime_cierra(void) {                     /* el juego lo aborta: quitar el cuadro */
+    if (g_status[D_IME] == ST_RUNNING) {
+        JNIEnv *env = (JNIEnv *)SDL_AndroidGetJNIEnv();
+        jclass cls;
+        jmethodID m = ime_metodo(env, &cls, "cerrarTeclado", "()V");
+        if (m) { (*env)->CallStaticVoidMethod(env, cls, m); if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env); (*env)->DeleteLocalRef(env, cls); }
+        g_ime_button = IME_CLOSE;
+    }
     g_status[D_IME] = ST_FINISHED;
 }
 static void ime_store(void) {
@@ -60,7 +127,7 @@ static void dlg_result(int d, uint32_t res) {
     if (res) {
         switch (d) {
             case D_MSG: case D_SAVE: vita_write32(res + 4, RES_OK); vita_write32(res + 8, BUTTON_YES); break;
-            case D_IME: ime_store(); vita_write32(res + 0, RES_OK); vita_write32(res + 4, IME_ENTER); break;
+            case D_IME: ime_store(); vita_write32(res + 0, RES_OK); vita_write32(res + 4, g_ime_button); break;
             case D_TROPHY: vita_write32(res + 0, RES_OK); break;
             default: vita_write32(res + 0, RES_USER_CANCELED); break;
         }
@@ -110,8 +177,6 @@ static void lista(uint32_t lp) {
 }
 /* Lista táctil de partidas: ProjectBaseballActivity.elegirPartida (diálogo de Android) por JNI.
  * Devuelve el índice elegido o -1 si se cancela. */
-#include <jni.h>
-#include <SDL_system.h>
 static void ascii(char *d, size_t n, const char *s) {   /* NewStringUTF quiere UTF-8 válido: solo ASCII */
     size_t k = 0;
     for (; s && *s && k + 1 < n; s++) d[k++] = ((unsigned char)*s >= 0x20 && (unsigned char)*s < 0x7F) ? *s : ' ';
@@ -189,7 +254,7 @@ void savedialog_result(uint32_t res) {
 
 #define DIALOG(prefix, d)                                                          \
     void vita_hle_##prefix##Init(void)      { if (d == D_IME) { ime_init(r0); r0 = 0; } else dlg_init(d); } \
-    void vita_hle_##prefix##GetStatus(void) { r0 = (uint32_t)g_status[d]; }        \
+    void vita_hle_##prefix##GetStatus(void) { if (d == D_IME) ime_mira(); r0 = (uint32_t)g_status[d]; } \
     void vita_hle_##prefix##GetResult(void) { dlg_result(d, r0); }                 \
     void vita_hle_##prefix##Term(void)      { g_status[d] = ST_NONE; r0 = 0; }
 
@@ -205,7 +270,7 @@ DIALOG(sceNpMessageDialog, D_NPMSG)
 DIALOG(sceNpProfileDialog, D_PROFILE)
 DIALOG(sceNpTrophySetupDialog, D_TROPHY)
 void vita_hle_sceMsgDialogAbort(void)       { g_status[D_MSG] = ST_FINISHED; r0 = 0; }
-void vita_hle_sceImeDialogAbort(void)       { g_status[D_IME] = ST_FINISHED; r0 = 0; }
+void vita_hle_sceImeDialogAbort(void)       { ime_cierra(); r0 = 0; }
 void vita_hle_sceNpMessageDialogAbort(void) { g_status[D_NPMSG] = ST_FINISHED; r0 = 0; }
 void vita_hle_sceSaveDataDialogAbort(void)  { savedialog_finish(); r0 = 0; }
 void vita_hle_sceSaveDataDialogContinue(void)     { savedialog_init(r0); r0 = 0; }

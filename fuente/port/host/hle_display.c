@@ -210,6 +210,29 @@ static int memoria_necesaria(void) {
     if ((nowin || every) && (f <= 3 || (every && f % (unsigned)every == 0))) return 1;
     return !nowin && !gpu_has_window();
 }
+#ifdef __ANDROID__   /* ANDROID p59: proporción de la cámara del juego durante el partido (imagen de 720x408) */
+static void pb_pano_camara(int w) {
+    extern float pb_pano_proporcion(void);
+    static uint32_t pr_de[2], orig[2]; static uint8_t aut[2]; static const uint32_t donde[2] = { 0x81E60CA8u, 0x81E60CACu };
+    float a = w == 720 ? pb_pano_proporcion() : 0.0f;
+    if (a <= 0.0f && !pr_de[0] && !pr_de[1]) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t cam = vita_read32(donde[i]); if (cam < 0x81000000u || !vita_mem_ptr(cam, 0x5B0)) continue;
+        uint32_t pr = vita_read32(cam + 0x468); if (pr < 0x81000000u || !vita_mem_ptr(pr, 0x70)) continue;
+        vfp_reg v, q; v.u = vita_read32(pr + 0x20); q.f = a;
+        if (a > 0.0f) {
+            /* +0x6C bit 2 = «proporción automática» (ancho/alto de la imagen). Se copia con la cámara a «RenderCamera», la que
+             * dibuja: con él puesto, esa vuelve a 960/544 y la imagen saldría solo estirada. */
+            uint8_t fl = vita_read8(pr + 0x6C);
+            if (pr_de[i] != pr) aut[i] = 0;
+            if (fl & 4) { aut[i] = 4; vita_write8(pr + 0x6C, fl & ~4u); vita_write8(cam + 0x3E0, vita_read8(cam + 0x3E0) | 0x80u); }
+            if (v.u == q.u || !(v.f > 1.2f && v.f < 3.0f)) continue;
+            if (pr_de[i] != pr) printf("[panoramico] camara %d: %.4f -> %.4f\n", i, v.f, a);
+            pr_de[i] = pr; orig[i] = v.u; vita_write32(pr + 0x20, q.u);
+        } else if (pr_de[i]) { if (pr_de[i] == pr) { vita_write32(pr + 0x20, orig[i]); vita_write8(pr + 0x6C, vita_read8(pr + 0x6C) | aut[i]); } pr_de[i] = 0; aut[i] = 0; }
+    }
+}
+#endif
 static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format) {
     if (memoria_necesaria()) gpu_sync_all();
     port_brillo_aplica();
@@ -316,6 +339,9 @@ static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format
         }
     }
 
+#ifdef __ANDROID__
+    pb_pano_camara(w);   /* p59 */
+#endif
     maybe_dump();
 
     /* Limite de frames: si el juego no espera, no lo dejamos girar a 3000 fps. */

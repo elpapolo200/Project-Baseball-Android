@@ -372,3 +372,23 @@ igual), 17 tramos de 5 s. Tamaño = caja de la pieza proyectada en pantalla, pie
   (escenas + pase final) son ~3 % con < 8 % y ~19-20 % quitando el estadio ENTERO.
 - El ~40 % de diciembre (11,5 -> 6,8 ms) era de la escena principal, no del total, y comparando partidos distintos.
 - Código de la prueba: `fuente/android/prueba_estadio_ligero.py` (no está en la app). **Rendimiento cerrado.**
+
+### Controlador Turnip: probado y descartado (2026-12-23)
+
+A petición del usuario. Turnip v26.0.0 R8 (Mesa, compilado por terceros: `K11MCH1/AdrenoToolsDrivers`) cargado dentro de la app con
+libadrenotools, sin root. Regla acordada: si no baja al menos un 15 % el gasto de GPU, o se ve mal, se quita.
+S22 Ultra, misma APK, x1,5 + FXAA, partido de 40 s, piel a ~36 °C al arrancar, una pasada por modo y dos de fábrica.
+
+| Controlador | FPS medio | FPS mín. | Ciclos GPU/fotograma | Muestras con GPU recortada |
+|---|---|---|---|---|
+| de fábrica (primera) | 57,2 | 42,2 | 6,09 M | 31 % |
+| Turnip, automático | 52,7 | 45,4 | 9,73 M (+59 %) | 61 % |
+| Turnip, `TU_DEBUG=gmem` | 51,5 | 43,1 | 10,58 M (+73 %) | 60 % |
+| Turnip, `TU_DEBUG=sysmem` | 44,8 | 34,6 | 7,71 M (+26 %) | 67 % |
+| de fábrica (última) | 56,8 | 44,7 | 6,15 M | 49 % |
+
+- Arranca, llega al partido y la imagen se ve bien (vista de bateo, AT&T Park), pero gasta más GPU en todos los modos: **descartado**.
+- Solo dice algo del Adreno 730 y de esta versión de Turnip; en otros teléfonos no se ha probado.
+- Quitado del código y del teléfono. Medidas y cambio (`cambio.patch`) en `pruebas/turnip/`. Al quitar una carpeta de CMake hay que
+  borrar también `app/app/.cxx/Release/<hash>`: si no, Gradle falla con CXX1409.
+- **Rendimiento cerrado.**

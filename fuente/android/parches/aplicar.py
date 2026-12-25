@@ -2948,4 +2948,240 @@ void gpu_scene_end(void) {
     if ok58:
         open(fg53, 'w', encoding='utf-8').write(g58); cambios += 1
 
+# 59. Panorámico real (2026-12-22). [video] panoramico=1 (PB_PANO): durante el partido la imagen llena la
+#     pantalla enseñando más campo a los lados, sin estirar ni recortar. Tres piezas:
+#     a) la proporción de la «Game Camera» del juego ([0x81E60CA8] -> +0x468 -> +0x20, de fábrica 16/9) pasa a la
+#        de la ventana: con ella el juego calcula la proyección Y lo que se ve, así que no falta nada en los bordes;
+#     b) la imagen del partido (720x408; los menús van a 960x544) se presenta a todo lo ancho; menús como siempre;
+#     c) los dibujos del marcador (cámara fija «ElementRenderer»: x de 0 a 960 a distancia 480) se encogen a lo ancho hacia el centro, para que no
+#        salgan estirados; los que ocupan todo el ancho (fundidos, franjas) se dejan.
+#     El toque se sigue midiendo sobre el cuadro 16:9 del centro, que es donde queda el marcador.
+def r59(ruta, pares):
+    b = open(ruta, 'rb').read(); crlf = b'\r\n' in b; t = b.decode('utf-8').replace('\r\n', '\n')
+    if 'ANDROID p59' in t: return 0
+    for viejo, nuevo_ in pares:
+        if t.count(viejo) != 1: print('p59: no encaja en', ruta, repr(viejo[:60])); return 0
+        t = t.replace(viejo, nuevo_)
+    open(ruta, 'wb').write((t.replace('\n', '\r\n') if crlf else t).encode('utf-8')); return 1
+cambios += r59(os.path.join(raiz, 'host', 'gpu_vk.c'), [
+('int gpu_ventana_a_panel(int mx, int my, int *px, int *py) {', """/* ANDROID p59: proporción de la ventana si el panorámico está puesto y la ventana es más ancha que 16:9; 0 = apagado */
+static VkExtent2D g_swap_ext;
+float pb_pano_proporcion(void) {
+    static int on = -1;
+    if (on < 0) { extern int launcher_ini_int(const char *, const char *, int); const char *e = getenv("PB_PANO"); on = e ? atoi(e) : launcher_ini_int("video", "panoramico", 0); }
+    if (on <= 0 || !g_swap_ext.width || !g_swap_ext.height) return 0.0f;
+    float a = (float)g_swap_ext.width / (float)g_swap_ext.height;
+    return a < 1.80f ? 0.0f : a > 2.40f ? 2.40f : a;
+}
+int gpu_ventana_a_panel(int mx, int my, int *px, int *py) {"""),
+('      dw = dw * (uint32_t)zoom / 100u; dh = dh * (uint32_t)zoom / 100u; }\n#endif\n', """      if (pb_pano_proporcion() <= 0.0f) { dw = dw * (uint32_t)zoom / 100u; dh = dh * (uint32_t)zoom / 100u; } }
+    uint32_t dw16 = dw, dh16 = dh;   /* p59: cuadro 16:9 (toque) */
+    if (w == 720 && pb_pano_proporcion() > 0.0f) { dh = wh; dw = (uint32_t)((float)wh * pb_pano_proporcion() + 0.5f); if (dw > ww) dw = ww; }
+#endif
+"""),
+('g_pres_rect[2] = (int32_t)dw; g_pres_rect[3] = (int32_t)dh;\n', """g_pres_rect[2] = (int32_t)dw; g_pres_rect[3] = (int32_t)dh;
+#ifdef __ANDROID__   /* p59 */
+    if (dw16 != dw) { g_pres_rect[0] = ((int32_t)ww - (int32_t)dw16) / 2; g_pres_rect[1] = ((int32_t)wh - (int32_t)dh16) / 2; g_pres_rect[2] = (int32_t)dw16; g_pres_rect[3] = (int32_t)dh16; }
+#endif
+"""),
+])
+cambios += r59(os.path.join(raiz, 'host', 'hle_display.c'), [
+('static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format) {\n', """#ifdef __ANDROID__   /* ANDROID p59: proporción de la cámara del juego durante el partido (imagen de 720x408) */
+static void pb_pano_camara(int w) {
+    extern float pb_pano_proporcion(void);
+    static uint32_t pr_de[2], orig[2]; static uint8_t aut[2]; static const uint32_t donde[2] = { 0x81E60CA8u, 0x81E60CACu };
+    float a = w == 720 ? pb_pano_proporcion() : 0.0f;
+    if (a <= 0.0f && !pr_de[0] && !pr_de[1]) return;
+    for (int i = 0; i < 2; i++) {
+        uint32_t cam = vita_read32(donde[i]); if (cam < 0x81000000u || !vita_mem_ptr(cam, 0x5B0)) continue;
+        uint32_t pr = vita_read32(cam + 0x468); if (pr < 0x81000000u || !vita_mem_ptr(pr, 0x70)) continue;
+        vfp_reg v, q; v.u = vita_read32(pr + 0x20); q.f = a;
+        if (a > 0.0f) {
+            /* +0x6C bit 2 = «proporción automática» (ancho/alto de la imagen). Se copia con la cámara a «RenderCamera», la que
+             * dibuja: con él puesto, esa vuelve a 960/544 y la imagen saldría solo estirada. */
+            uint8_t fl = vita_read8(pr + 0x6C);
+            if (pr_de[i] != pr) aut[i] = 0;
+            if (fl & 4) { aut[i] = 4; vita_write8(pr + 0x6C, fl & ~4u); vita_write8(cam + 0x3E0, vita_read8(cam + 0x3E0) | 0x80u); }
+            if (v.u == q.u || !(v.f > 1.2f && v.f < 3.0f)) continue;
+            if (pr_de[i] != pr) printf("[panoramico] camara %d: %.4f -> %.4f\\n", i, v.f, a);
+            pr_de[i] = pr; orig[i] = v.u; vita_write32(pr + 0x20, q.u);
+        } else if (pr_de[i]) { if (pr_de[i] == pr) { vita_write32(pr + 0x20, orig[i]); vita_write8(pr + 0x6C, vita_read8(pr + 0x6C) | aut[i]); } pr_de[i] = 0; aut[i] = 0; }
+    }
+}
+#endif
+static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format) {
+"""),
+('    maybe_dump();\n\n    /* Limite de frames', """#ifdef __ANDROID__
+    pb_pano_camara(w);   /* p59 */
+#endif
+    maybe_dump();
+
+    /* Limite de frames"""),
+])
+cambios += r59(os.path.join(raiz, 'host', 'gxm.c'), [
+('        viewport[2] = (float)c->tw; viewport[3] = (float)c->th;\n    }\n', """        viewport[2] = (float)c->tw; viewport[3] = (float)c->th;
+    }
+#ifdef __ANDROID__   /* ANDROID p59: marcador del partido con su forma normal en la imagen panorámica */
+    if (c->tw == 720 && c->th == 408 && v->mvp && d.vp_enable && d.depth_func == 7) {
+        extern float pb_pano_proporcion(void);
+        float a = pb_pano_proporcion(), m[16];
+        if (a > 0.0f && read_matrix(c, v->mvp, m) && fabsf(m[12] + 480.0f) < 0.5f && fabsf(m[15] - 480.0f) < 0.5f && fabsf(m[0] - 1.0f) < 0.01f && m[3] == 0.0f) {
+            float mn = 1e9f, mx = -1e9f;
+            for (int k = 0; k < v->nattr; k++) {
+                const Attr *at = &v->attr[k];
+                if (at->slot != SLOT_POS || at->stream >= 16 || !streams[at->stream]) continue;
+                uint32_t st = v->stride[at->stream], n = maxsrc - crudo_lo + 1;
+                const uint8_t *q = (const uint8_t *)vita_mem_ptr(streams[at->stream] + at->offset + crudo_lo * st, (n - 1) * st + comp_size(at->format) * at->comps);
+                if (!q) break;
+                for (uint32_t i = 0; i < n && i < 1024; i++) {
+                    float x[3] = { 0, 0, 0 };
+                    for (int ci = 0; ci < at->comps && ci < 3; ci++) x[ci] = read_comp(q + i * st, at->format, ci);
+                    float w = m[3] * x[0] + m[7] * x[1] + m[11] * x[2] + m[15], y = w > 1.0f ? (m[0] * x[0] + m[4] * x[1] + m[8] * x[2] + m[12]) / w : -9.0f;
+                    if (y < mn) mn = y;
+                    if (y > mx) mx = y;
+                }
+                break;
+            }
+            if (mn <= mx && !(mn <= -0.99f && mx >= 0.99f)) {
+                float k = (960.0f / 544.0f) / a, cx = (float)c->tw * 0.5f;
+                viewport[0] = cx + (viewport[0] - cx) * k; viewport[2] *= k;
+            }
+        }
+    }
+#endif
+"""),
+])
+
+# 60. Congelado al cambiar jugadores en el roster (y al crear jugador en RTTS). Los jugadores sin foto se dibujan en 3D y cada
+#     cara reserva y suelta un «RTdriver» de 5 MB por fotograma. Los números (UID) de bloque no se reutilizaban: a los 4095
+#     pedidos todos fallaban con «SIN MEMORIA» y además se perdía el bloque. Ahora se reutilizan los libres, dando la vuelta a
+#     la tabla para no repetir uno recién soltado. Lo mismo con los render targets y objetos de sincronización de GXM.
+def r60(ruta, pares):
+    b = open(ruta, 'rb').read(); crlf = b'\r\n' in b; t = b.decode('utf-8').replace('\r\n', '\n')
+    if 'ANDROID p60' in t: return 0
+    for viejo, nuevo_ in pares:
+        if t.count(viejo) != 1: print('p60: no encaja en', ruta, repr(viejo[:60])); return 0
+        t = t.replace(viejo, nuevo_)
+    open(ruta, 'wb').write((t.replace('\n', '\r\n') if crlf else t).encode('utf-8')); return 1
+cambios += r60(os.path.join(raiz, 'host', 'hle_kernel.c'), [
+('static int g_nuids = 1;\n', """static int g_nuids = 1;   /* ANDROID p60: siguiente número a probar; los libres (0) se reutilizan */
+static uint32_t uid_nuevo(uint32_t base) {
+    uint32_t uid = 0;
+    EnterCriticalSection(&g_mem_cs);
+    for (int k = 1; k < 4096 && !uid; k++) {
+        int i = g_nuids; g_nuids = i >= 4095 ? 1 : i + 1;
+        if (!g_block_uid_base[i]) { g_block_uid_base[i] = base; uid = MEMBLOCK_UID_BASE + (uint32_t)i; }
+    }
+    LeaveCriticalSection(&g_mem_cs);
+    return uid;
+}
+"""),
+("""    if (!base || g_nuids >= 4096) {
+""", """    uint32_t uid = base ? uid_nuevo(base) : 0;
+    if (base && !uid) block_free_addr(base);
+    if (!uid) {
+"""),
+("""    g_block_uid_base[g_nuids] = base;
+    r0 = MEMBLOCK_UID_BASE + (uint32_t)g_nuids++;
+    printf("[kernel] AllocMemBlock('%s', 0x%X, %u KB) -> 0x%08X\\n", name, type, size >> 10, base);
+""", """    r0 = uid;
+    static unsigned pedidos;   /* las caras 3D piden uno por fotograma: solo los primeros y uno de cada 1000 */
+    if (++pedidos <= 200 || pedidos % 1000 == 0) {
+        printf("[kernel] AllocMemBlock('%s', 0x%X, %u KB) -> 0x%08X (pedido %u)\\n", name, type, size >> 10, base, pedidos);
+        if (pedidos > 200) { extern void gxm_cuenta_objetos(void); gxm_cuenta_objetos(); }
+    }
+"""),
+("(i > 0 && i < (uint32_t)g_nuids) ? g_block_uid_base[i] : 0", "(i > 0 && i < 4096u) ? g_block_uid_base[i] : 0"),
+("""    block_free_addr(base);
+    g_block_uid_base[r0 - MEMBLOCK_UID_BASE] = 0;
+""", """    g_block_uid_base[r0 - MEMBLOCK_UID_BASE] = 0;
+    block_free_addr(base);
+"""),
+])
+cambios += r60(os.path.join(raiz, 'host', 'gxm.c'), [
+("""/* --- GXP -------------------------------------------------------------------- */
+
+""", """/* ANDROID p60: objetos de 0x40 bytes que el juego crea y destruye sin parar (render targets y sincronización de las caras 3D).
+ * Lista de libres dentro del propio objeto: +0x38 marca, +0x3C siguiente. */
+#define OBJ_VIVO  0x4F56494Fu
+#define OBJ_LIBRE 0x4C494252u
+static uint32_t g_obj_libre; static unsigned g_obj_reusados;
+static volatile char g_obj_cerrojo;
+#define OBJ_CIERRA() while (__atomic_test_and_set(&g_obj_cerrojo, __ATOMIC_ACQUIRE)) Sleep(0)
+#define OBJ_ABRE()   __atomic_clear(&g_obj_cerrojo, __ATOMIC_RELEASE)
+static uint32_t obj40_nuevo(void) {
+    OBJ_CIERRA();
+    uint32_t a = g_obj_libre;
+    if (a) { g_obj_libre = vita_read32(a + 0x3C); memset(vita_mem_ptr(a, 0x40), 0, 0x40); g_obj_reusados++; }
+    else a = obj_alloc(0x40);
+    if (a) vita_write32(a + 0x38, OBJ_VIVO);
+    OBJ_ABRE();
+    return a;
+}
+static void obj40_suelta(uint32_t a) {
+    if (!a || !vita_mem_ptr(a, 0x40)) return;
+    OBJ_CIERRA();
+    if (vita_read32(a + 0x38) == OBJ_VIVO) { vita_write32(a + 0x38, OBJ_LIBRE); vita_write32(a + 0x3C, g_obj_libre); g_obj_libre = a; }
+    OBJ_ABRE();
+}
+
+/* --- GXP -------------------------------------------------------------------- */
+
+"""),
+("""    uint32_t params = r0, out = r1;
+    uint32_t self = obj_alloc(0x40);
+    if (!self || !vita_mem_ptr(out, 4)) { r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+    vita_write32(self, vita_read16(params + 4));
+""", """    uint32_t params = r0, out = r1;
+    uint32_t self = obj40_nuevo();
+    if (!self || !vita_mem_ptr(out, 4)) { obj40_suelta(self); r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+    vita_write32(self, vita_read16(params + 4));
+"""),
+("void vita_hle_sceGxmDestroyRenderTarget(void) { r0 = GXM_OK; }", "void vita_hle_sceGxmDestroyRenderTarget(void) { obj40_suelta(r0); r0 = GXM_OK; }"),
+("""    uint32_t self = obj_alloc(0x20);
+    if (!self || !vita_mem_ptr(r0, 4)) { r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+""", """    uint32_t self = obj40_nuevo();
+    if (!self || !vita_mem_ptr(r0, 4)) { obj40_suelta(self); r0 = GXM_ERR_OUT_OF_MEMORY; return; }
+"""),
+("void vita_hle_sceGxmSyncObjectDestroy(void) { r0 = GXM_OK; }", """void vita_hle_sceGxmSyncObjectDestroy(void) { obj40_suelta(r0); r0 = GXM_OK; }
+void gxm_cuenta_objetos(void) {
+    printf("[objetos] superficies %d/%d, vprog %d, fprog %d de %d, paletas %d, objetos %u KB de 4096, reutilizados %u\\n",
+           g_nsurf, MAX_SURF, g_nvp, g_nfp, MAX_PROGS, *pb_npal(), (g_obj_top - g_obj_base) >> 10, g_obj_reusados);
+    fflush(stdout);
+}"""),
+("static int g_nsurf;\n", "static int g_nsurf;\nstatic int *pb_npal(void);   /* p60 */\n"),
+("static int g_npal;\n", "static int g_npal;\nstatic int *pb_npal(void) { return &g_npal; }   /* p60 */\n"),
+])
+
+# 61. Congelado al intercambiar dos jugadores sin foto en Roster Control > Player Movement. El juego borra las caras 3D viejas
+#     a mitad de una escena y llama a sceGxmFinish. El hilo GPU tiene g_cs desde que empieza la escena hasta que termina, así
+#     que el hilo principal se quedaba esperando un cerrojo que solo se suelta cuando él mismo cierra la escena. Con una escena
+#     abierta, la espera la hace el hilo GPU (el cerrojo es recursivo) por la cola, y el principal espera a que se vacíe.
+def r61(ruta, pares):
+    b = open(ruta, 'rb').read(); crlf = b'\r\n' in b; t = b.decode('utf-8').replace('\r\n', '\n')
+    if 'ANDROID p61' in t: return 0
+    for viejo, nuevo_ in pares:
+        if t.count(viejo) != 1: print('p61: no encaja en', ruta, repr(viejo[:60])); return 0
+        t = t.replace(viejo, nuevo_)
+    open(ruta, 'wb').write((t.replace('\n', '\r\n') if crlf else t).encode('utf-8')); return 1
+cambios += r61(os.path.join(raiz, 'host', 'gpu_vk.c'), [
+('CQ_WANTRAW = 8, CQ_REPITE = 9 };\n', 'CQ_WANTRAW = 8, CQ_REPITE = 9, CQ_COMPLETA = 10 };\nstatic void cq_completa(uint32_t motivo);   /* ANDROID p61 */\n'),
+('            case CQ_WANTRAW: gpu_target_want_raw16(); break;\n', '            case CQ_WANTRAW: gpu_target_want_raw16(); break;\n            case CQ_COMPLETA: cq_completa(q->a[0]); break;   /* p61 */\n'),
+('void gpu_sync_all(void) { cq_vacia(); gpu_sync_all_impl(); }\nvoid gpu_sync_all_m(int motivo) { cq_vacia(); gpu_sync_all_m_impl(motivo); }\nvoid gpu_finish_ligero(void) {', """/* p61: con una escena abierta el hilo GPU tiene g_cs hasta que se cierre: que complete él las escenas anteriores. */
+static int completa_en_escena(uint32_t motivo) {
+    if (!(cq_activo() && pb_async_activo() && g_pb_en_escena)) return 0;
+    static unsigned n;
+    if (++n == 1 || n % 1000 == 0) printf("[gxm] espera a la GPU con una escena abierta: %u\\n", n);
+    cq_simple(CQ_COMPLETA, &motivo, 1);
+    cq_vacia();
+    return 1;
+}
+void gpu_sync_all(void) { if (completa_en_escena(3)) return; cq_vacia(); gpu_sync_all_impl(); }
+void gpu_sync_all_m(int motivo) { if (completa_en_escena((uint32_t)motivo)) return; cq_vacia(); gpu_sync_all_m_impl(motivo); }
+static void finish_ligero_impl(void);
+static void cq_completa(uint32_t motivo) { if (motivo == 0x100u) finish_ligero_impl(); else gpu_sync_all_m_impl((int)motivo); }
+void gpu_finish_ligero(void) {"""),
+('if (!sin_cola) cq_vacia(); }\n    if (!g_ok) return;\n    EnterCriticalSection(&g_cs);\n    for (int k = 0; k < g_nctx; k++) {\n', 'if (completa_en_escena(0x100u)) return; if (!sin_cola) cq_vacia(); }   /* p61 */\n    finish_ligero_impl();\n}\nstatic void finish_ligero_impl(void) {\n    if (!g_ok) return;\n    EnterCriticalSection(&g_cs);\n    for (int k = 0; k < g_nctx; k++) {\n'),
+])
+
 print(f'parches de Android: {cambios} cambios')

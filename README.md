@@ -23,11 +23,11 @@ ProjectBaseball/
 
 **¿Ya lo tienes en Vita3K?** La app busca MLB 15 instalado en Vita3K (`ux0/app/PCSA00511`) y su eboot descifrado
 («Decrypt All SELF», en `cache/decrypted_selfs/PCSA00511/`) y los usa tal cual, sin copiar los 4 GB. Si Vita3K
-guarda sus datos en `Android/data`, Android no deja leerlos a otras apps: la pantalla de opciones explica cómo moverlos.
+guarda sus datos en `Android/data`, Android no deja leerlos a otras apps: la portada de la app explica cómo moverlos.
 
 **No hace falta PC.** La app hace el resto:
 - Si el `eboot.bin` está en `ProjectBaseball/` (o dentro de `PCSA00511/`), lo convierte sola a `eboot.elf`.
-  Si está en otra carpeta, toca **«Elegir eboot.bin»** en la pantalla de opciones.
+  Si está en otra carpeta, toca **«Elegir eboot.bin»** en la portada.
 - **La primera vez que tocas JUGAR, prepara el juego** («Preparando el juego»): traduce *tu* eboot a código para tu
   teléfono y lo compila con el clang/lld que lleva dentro. En un Galaxy S22 tarda unos **25 minutos**; solo se hace
   una vez (y otra vez si cambias de eboot o de versión de la app). No salgas de la app ni bloquees la pantalla.
@@ -38,19 +38,20 @@ El resultado (`libjuego.so`) es el código del juego: se queda en tu teléfono, 
 
 1. Descarga `ProjectBaseball-vX.Y.Z.apk` de [Releases](https://github.com/elpapolo200/Project-Baseball-Android/releases) e instálala.
 2. Ábrela: pide el permiso **«Acceso a todos los archivos»** (para leer la carpeta `ProjectBaseball`).
-3. Copia la carpeta `ProjectBaseball` al teléfono. En la pantalla de opciones el recuadro debe salir en verde.
+3. Copia la carpeta `ProjectBaseball` al teléfono. En la portada de la app debe salir «Juego listo» o «Se preparará al tocar JUGAR».
 4. Toca **JUGAR**. La primera vez se prepara el juego (unos minutos); después arranca directamente al menú
    principal, sin logos ni «pulsa START». El juego va a **30 FPS** por defecto;
-   en opciones se puede poner en **Máximos (hasta 60)**, que calienta y gasta más.
+   en Gráficos se puede poner en **Máximos (hasta 60)**, que calienta y gasta más.
 
 **Actualizaciones:** desde la v0.3.0 la app avisa al abrirla si hay una versión nueva y la instala si aceptas. Para eso
 consulta la lista de publicaciones de GitHub; no envía ningún dato tuyo.
 
-**Pantalla de opciones:** idioma (español / English), resolución interna (x1, x1,5, x2), fotogramas por segundo, brillo, nitidez, zoom,
-suavizado, sombras, público en las gradas (no / cartón / completo), botones en pantalla y multijugador.
+**Menú:** *Gráficos* (resolución interna x1, x1,5 o x2, FPS, partido en 16:9 o en pantalla panorámica, público en las gradas,
+suavizado y sombras), *Controles* (tamaño y opacidad de los botones en pantalla), *Multijugador* y *Ajustes* (idioma español / English,
+archivos del juego y valores por defecto).
 
 **Controles:** botones en pantalla (se ocultan con «◐»), pantalla táctil de la Vita tocando fuera de los botones,
-o un mando Bluetooth.
+o un mando Bluetooth. Para escribir nombres se abre el teclado del teléfono.
 
 ## Multijugador en la misma wifi (EXPERIMENTAL)
 
@@ -102,7 +103,8 @@ you need your own copy (PCSA00511). Put a `ProjectBaseball` folder in internal s
 `PCSA00511` folder and your decrypted `eboot.bin` (Vita3K "Decrypt All SELF"), or pick it with *Choose eboot.bin*.
 If MLB 15 is installed in Vita3K, the app finds it and uses it in place. The game boots straight to the main menu
 and runs at 30 FPS by default; *Maximum (up to 60)* in the options runs hotter. Since v0.3.0 the app tells you on launch
-when a new version is available and installs it if you accept.
+when a new version is available and installs it if you accept. Matches can optionally fill the screen (true widescreen),
+and the phone keyboard opens to type player names.
 No PC needed: the first time you tap PLAY the app translates *your* eboot for your phone with its built-in
 clang/lld (~25 min on a Galaxy S22, once). Install the APK from Releases, grant "All files access", and tap PLAY.
 The options screen has an English mode (Idioma / Language). LLVM (clang/lld): Apache 2.0 with LLVM exception.
