@@ -48,13 +48,28 @@ import java.util.Collections;
 public class OpcionesActivity extends Activity {
     private static final int FONDO = 0xFF05122F, PANEL = 0xFF0D2150, PANEL2 = 0xFF1A356F, TEXTO = 0xFFEFF4FF, GRIS = 0xFFA3B5DD,
                              LINEA = 0xFF16305F, ACENTO = 0xFF2F7BFF, ROJO = 0xFFD3202A, OK = 0xFF5FD39A, MAL = 0xFFFF8A8A, AVISO = 0xFFFFC55C;
-    private static final int INICIO = 0, GRAFICOS = 1, CONTROLES = 2, MULTI = 3, AJUSTES = 4;
+    private static final int INICIO = 0, GRAFICOS = 1, CONTROLES = 2, MULTI = 3, AJUSTES = 4, EDITOR = 5;
     private int pagina = INICIO;
     private Ini ini;
     private TextView nota;                       /* frase de ayuda de Gráficos: la de la última opción tocada */
     private boolean cambios;                     /* hay opciones sin guardar */
+    /* Con el juego abierto (MenuJuegoActivity): fondo transparente, solo Gráficos y Controles, y todo se aplica al tocarlo. */
+    protected boolean enJuego() { return false; }
+    private FrameLayout raizJuego;
+    private final Runnable aplica = () -> { if (cambios) guardar(); };
+    private final Runnable velo = () -> { if (raizJuego != null) raizJuego.setBackgroundColor(VELO); };
+    private static final int VELO = 0xE005122F, VELO_CLARO = 0x5005122F;
+    private void cambio() {
+        cambios = true;
+        if (!enJuego()) return;
+        View d = getWindow().getDecorView();
+        d.removeCallbacks(aplica); d.postDelayed(aplica, 120);
+        if (raizJuego != null && pagina == GRAFICOS) {   /* se aclara un momento para ver el efecto en el juego */
+            raizJuego.setBackgroundColor(VELO_CLARO); d.removeCallbacks(velo); d.postDelayed(velo, 1600);
+        }
+    }
     /* resultado de comprobar() */
-    private boolean todoBien, porPreparar, faltaEboot;
+    private boolean todoBien, porPreparar, faltaEboot, ebootMalo;
     private String textoEstado = "";
     /* valores */
     private int res, fps, tamBotones, opacidad, publico, pano;
@@ -85,12 +100,15 @@ public class OpcionesActivity extends Activity {
     @Override
     protected void onCreate(Bundle b) {
         super.onCreate(b);
+        if (!enJuego() && ProjectBaseballActivity.hayJuego()) { finish(); return; }   /* se tocó el icono con el juego abierto: se vuelve a él */
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
-        getWindow().getDecorView().setBackgroundColor(FONDO);
+        getWindow().getDecorView().setBackgroundColor(enJuego() ? Color.TRANSPARENT : FONDO);
+        if (enJuego()) pagina = GRAFICOS;
         WindowManager.LayoutParams a = getWindow().getAttributes();
         a.layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES;
         getWindow().setAttributes(a);
         if (b != null) pagina = b.getInt("pagina", INICIO);
+        if (enJuego()) return;
         try { en = ingles(new Ini()); Fallos.avisar(this, en); } catch (Throwable e) { }   /* último cierre anormal, si lo hubo */
         Actualizacion.mirar(this, en);   /* ¿hay versión nueva en GitHub? */
     }
@@ -100,12 +118,15 @@ public class OpcionesActivity extends Activity {
     @Override
     protected void onResume() {
         super.onResume();
+        if (isFinishing()) return;
+        if (pagina == EDITOR && ini != null) return;   /* no perder lo que se está colocando */
+        if (enJuego()) { construir(); return; }
         Vita3K.olvidar();   /* al volver (p. ej. de Vita3K tras «Decrypt All SELF») se busca otra vez */
         construir();   /* al volver de dar el permiso se relee todo */
         Actualizacion.alVolver(this);
     }
     @Override
-    protected void onPause() { guardarSiHace(); super.onPause(); }
+    protected void onPause() { if (ini != null) guardarSiHace(); super.onPause(); }
 
     @Override
     public void onWindowFocusChanged(boolean f) { super.onWindowFocusChanged(f); if (f) pantallaCompleta(); }
@@ -114,7 +135,11 @@ public class OpcionesActivity extends Activity {
             | View.SYSTEM_UI_FLAG_LAYOUT_STABLE | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
     }
     @Override
-    public void onBackPressed() { if (pagina != INICIO) ir(INICIO); else super.onBackPressed(); }
+    public void onBackPressed() {
+        if (pagina == EDITOR) salirEditor();
+        else if (enJuego()) { guardarSiHace(); finish(); }
+        else if (pagina != INICIO) ir(INICIO); else super.onBackPressed();
+    }
 
     private boolean permiso() {
         return Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager();
@@ -155,7 +180,7 @@ public class OpcionesActivity extends Activity {
         opacidad = clamp(ini.getInt("pantalla_tactil", "opacidad", 80), 20, 100);
         cambios = false;
     }
-    private void construir() { cargar(); comprobar(); pintar(); }
+    private void construir() { cargar(); if (!enJuego()) comprobar(); pintar(); }
     private void ir(int p) { guardarSiHace(); pagina = p; pintar(); }
     private void guardarSiHace() { if (cambios && permiso()) guardar(); }
 
@@ -211,9 +236,12 @@ public class OpcionesActivity extends Activity {
 
     /* ---- pantallas ---- */
     private void pintar() {
-        nota = null;
-        FrameLayout raiz = new FrameLayout(this); raiz.setBackgroundColor(FONDO);
+        nota = null; perfiles = null;
+        FrameLayout raiz = new FrameLayout(this); raiz.setBackgroundColor(enJuego() ? VELO : FONDO);
+        raizJuego = enJuego() ? raiz : null;
+        if (enJuego()) ProjectBaseballActivity.verMando(false);   /* los botones de verdad estorban detrás; vuelven al cerrar */
         if (pagina == INICIO) inicio(raiz);
+        else if (pagina == EDITOR) editor(raiz);
         else {
             LinearLayout v = caja(LinearLayout.VERTICAL);
             v.addView(cabecera(), lp(LLENO, dp(60), 0));
@@ -265,7 +293,8 @@ public class OpcionesActivity extends Activity {
         int col = !todoBien ? MAL : porPreparar ? AVISO : OK;
         LinearLayout.LayoutParams li = lp(dp(18), dp(18), 0); li.rightMargin = dp(7);
         est.addView(icono(todoBien && !porPreparar ? R.drawable.ic_bien : R.drawable.ic_mal, col), li);
-        TextView te = texto(!permiso() ? t("Falta un permiso", "Permission needed") : !todoBien ? t("Faltan archivos del juego", "Game files missing")
+        TextView te = texto(!permiso() ? t("Falta un permiso", "Permission needed") : ebootMalo ? t("El eboot no es de la versión 1.01", "The eboot is not version 1.01")
+                            : !todoBien ? t("Faltan archivos del juego", "Game files missing")
                             : porPreparar ? t("Se preparará al tocar JUGAR", "Will be prepared when you tap PLAY") : t("Juego listo", "Game ready"), 13, col, 600);
         est.addView(te);
         TextView ve = texto(t("Versión ", "Version ") + Actualizacion.instalada(this), 13, GRIS, 400); ve.setPadding(dp(10), 0, 0, 0);
@@ -314,6 +343,21 @@ public class OpcionesActivity extends Activity {
 
     private View cabecera() {
         LinearLayout h = caja(LinearLayout.HORIZONTAL); h.setGravity(Gravity.CENTER_VERTICAL);
+        if (enJuego()) {
+            LinearLayout.LayoutParams ls = lp(dp(260), JUSTO, 0);
+            View s = segmento(new String[] { t("Gráficos", "Graphics"), t("Botones", "Buttons") }, pagina == CONTROLES ? 1 : 0, null, null);
+            for (int i = 0; i < 2; i++) { final int k = i == 0 ? GRAFICOS : CONTROLES; ((ViewGroup) s).getChildAt(i).setOnClickListener(v -> ir(k)); }
+            h.addView(s, ls);
+            h.addView(new View(this), lp(0, 1, 1));
+            LinearLayout.LayoutParams lx = lp(JUSTO, dp(40), 0); lx.rightMargin = dp(10);
+            h.addView(boton(t("Salir del juego", "Quit game"), PANEL2, 0xFF26478F, v -> new AlertDialog.Builder(this)
+                .setMessage(t("¿Salir del juego? Se pierde lo que no hayas guardado.", "Quit the game? Anything you haven't saved will be lost."))
+                .setNegativeButton(t("Cancelar", "Cancel"), null)
+                .setPositiveButton(t("Salir", "Quit"), (q, w) -> { guardarSiHace(); finish(); ProjectBaseballActivity.salir(); }).show()), lx);
+            Button sg = boton(t("Seguir jugando", "Resume"), ROJO, 0xFFA9161F, v -> { guardarSiHace(); finish(); });
+            h.addView(sg, lp(JUSTO, dp(40), 0));
+            return h;
+        }
         ImageView atras = icono(R.drawable.ic_volver, TEXTO); atras.setPadding(dp(10), dp(10), dp(10), dp(10));
         atras.setBackground(tocable(FONDO, PANEL, 12)); atras.setClickable(true); atras.setFocusable(true);
         atras.setContentDescription(t("Volver", "Back")); atras.setOnClickListener(v -> ir(INICIO));
@@ -325,7 +369,37 @@ public class OpcionesActivity extends Activity {
         return h;
     }
 
+    /* Perfiles de un toque (0.4.0). No tocan la pantalla (16:9 / panorámica) ni los avisos de FPS y temperatura.
+     * { resolución, suavizado, sombras, jugadores en alta, público }; los tres a 30 FPS. Equilibrado = como viene de fábrica. */
+    private static final int[][] PERFIL = { { 0, 0, 0, 0, 0 }, { 1, 1, 1, 1, 0 }, { 2, 1, 1, 1, 1 } };
+    private Button[] perfiles;
+    private int perfil() {
+        for (int i = 0; i < PERFIL.length; i++) {
+            int[] p = PERFIL[i];
+            if (fps == 30 && res == p[0] && suavizado == (p[1] != 0) && sombras == (p[2] != 0) && jugAlta == (p[3] != 0) && publico == p[4]) return i;
+        }
+        return -1;   /* a tu gusto: ninguno marcado */
+    }
+    private void ponPerfil(int i) {
+        int[] p = PERFIL[i];
+        res = p[0]; suavizado = p[1] != 0; sombras = p[2] != 0; jugAlta = p[3] != 0; publico = p[4]; fps = 30;
+        cambio();
+        pintar();
+        explica(i == 0 ? t("Ahorro: lo más fresco y lo que menos batería gasta. x1, sin suavizado, sin sombras y 30 FPS.", "Saver: coolest and easiest on the battery. x1, no smoothing, no shadows, 30 FPS.")
+              : i == 1 ? t("Equilibrado: buena imagen sin calentar de más. Es como viene la app.", "Balanced: good image without too much heat. This is how the app comes.")
+                       : t("Calidad: la imagen más nítida y público de cartón, a 30 FPS. Calienta más.", "Quality: the sharpest image with a cardboard crowd, at 30 FPS. Runs hotter."));
+    }
+    private void marcaPerfil() { if (perfiles != null) { int k = perfil(); for (int i = 0; i < perfiles.length; i++) pinta(perfiles[i], i == k); } }
+
     private void graficos(LinearLayout c, LinearLayout fuera) {
+        LinearLayout fp = caja(LinearLayout.HORIZONTAL); fp.setGravity(Gravity.CENTER_VERTICAL);
+        fp.addView(texto(t("Perfil", "Preset"), 15, TEXTO, 600), lp(dp(100), JUSTO, 0));
+        LinearLayout sp = (LinearLayout) segmento(new String[] { t("Ahorro", "Saver"), t("Equilibrado", "Balanced"), t("Calidad", "Quality") }, perfil(), this::ponPerfil, null);
+        perfiles = new Button[sp.getChildCount()];
+        for (int i = 0; i < perfiles.length; i++) perfiles[i] = (Button) sp.getChildAt(i);
+        fp.addView(sp, lp(0, JUSTO, 1));
+        LinearLayout.LayoutParams lf = lp(LLENO, dp(50), 0); lf.bottomMargin = dp(4);
+        c.addView(fp, lf);
         LinearLayout cols = caja(LinearLayout.HORIZONTAL), a = caja(LinearLayout.VERTICAL), b = caja(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams la = lp(0, JUSTO, 59); la.rightMargin = dp(36);
         cols.addView(a, la); cols.addView(b, lp(0, JUSTO, 41));
@@ -340,11 +414,13 @@ public class OpcionesActivity extends Activity {
             t("Cartón casi no gasta. Completo es como en la Vita, con más calor y batería.", "Cardboard costs almost nothing. Full is like the Vita, with more heat and battery use.")));
         b.addView(interruptor(t("Suavizado de bordes", "Edge smoothing"), suavizado, v -> suavizado = v, t("Quita los dientes de sierra. Apagarlo ayuda a tener más FPS.", "Smooths jagged edges. Turning it off helps get more FPS.")));
         b.addView(interruptor(t("Sombras de jugadores", "Player shadows"), sombras, v -> sombras = v, t("Dibuja la sombra de cada jugador en el campo.", "Draws each player's shadow on the field.")));
-        b.addView(interruptor(t("Jugadores en alta calidad", "High quality players"), jugAlta, v -> jugAlta = v, t("Jugadores con más detalle. Gasta algo más.", "More detailed players. Uses a bit more power.")));
+        b.addView(interruptor(enJuego() ? t("Jugadores en alta (al reiniciar)", "High quality players (restart)") : t("Jugadores en alta calidad", "High quality players"), jugAlta, v -> jugAlta = v, enJuego() ? t("Jugadores con más detalle. Se notará la próxima vez que abras el juego.", "More detailed players. You will see it the next time you open the game.")
+            : t("Jugadores con más detalle. Gasta algo más.", "More detailed players. Uses a bit more power.")));
         b.addView(interruptor(t("Mostrar FPS", "Show FPS"), verFps, v -> verFps = v, t("Enseña los fotogramas por segundo mientras juegas.", "Shows frames per second while you play.")));
         b.addView(interruptor(t("Mostrar temperatura", "Show temperature"), verTemp, v -> verTemp = v, t("Enseña la temperatura del teléfono mientras juegas.", "Shows the phone temperature while you play.")));
         View raya = new View(this); raya.setBackgroundColor(LINEA); fuera.addView(raya, lp(LLENO, Math.max(1, dp(1)), 0));
-        nota = texto(t("Toca una opción para ver qué hace. Los cambios se aplican al iniciar el juego.", "Tap an option to see what it does. Changes apply when the game starts."), 13, GRIS, 400);
+        nota = texto(enJuego() ? t("El juego está en pausa. Los cambios se ven detrás al momento.", "The game is paused. Changes show behind right away.")
+            : t("Toca una opción para ver qué hace. También se pueden cambiar jugando, con el engranaje de arriba.", "Tap an option to see what it does. You can also change them while playing, with the gear at the top."), 13, GRIS, 400);
         nota.setGravity(Gravity.CENTER_VERTICAL); nota.setMaxLines(2);
         fuera.addView(nota, lp(LLENO, dp(52), 0));
     }
@@ -361,19 +437,97 @@ public class OpcionesActivity extends Activity {
             @Override protected void onMeasure(int w, int h) { int an = MeasureSpec.getSize(w); super.onMeasure(w, MeasureSpec.makeMeasureSpec(Math.round(an / forma), MeasureSpec.EXACTLY)); }
         };
         marco.setBackground(fondo(0xFF2B6B3C, 14)); marco.setClipToOutline(true);
-        final MandoEnPantalla m = new MandoEnPantalla(this); m.muestra();
+        final MandoEnPantalla m = new MandoEnPantalla(this); m.muestra(); m.posiciones(ini);
         marco.addView(m, new FrameLayout.LayoutParams(LLENO, LLENO));
         final Runnable ver = () -> m.config(botones, tamBotones / 100f, opacidad / 100f);
         ver.run();
         a.addView(interruptor(t("Botones en pantalla", "On-screen buttons"), botones, v -> { botones = v; ver.run(); }, null));
         a.addView(deslizador(t("Tamaño", "Size"), 70, 140, tamBotones, v -> { tamBotones = v; ver.run(); }));
         a.addView(deslizador(t("Opacidad", "Opacity"), 20, 100, opacidad, v -> { opacidad = v; ver.run(); }));
-        TextView n = texto(t("También sirve un mando Bluetooth. En el partido, el botón redondo de arriba oculta o muestra los botones, y tocar fuera de ellos es la pantalla táctil de la Vita.",
-                             "A Bluetooth controller also works. During the game, the round button at the top hides or shows the buttons, and touching outside them is the Vita touch screen."), 13, GRIS, 400);
+        LinearLayout.LayoutParams le = lp(LLENO, dp(42), 0); le.topMargin = dp(10);
+        a.addView(boton(t("Mover y cambiar tamaño", "Move and resize"), ACENTO, 0xFF1F5FD0, v -> ir(EDITOR)), le);
+        TextView n = texto(t("También sirve un mando Bluetooth. En el partido, los botones redondos de arriba son: ocultar los controles y abrir este menú.",
+                             "A Bluetooth controller also works. During the game, the round buttons at the top hide the controls and open this menu."), 13, GRIS, 400);
         n.setPadding(0, dp(14), 0, 0); a.addView(n);
         LinearLayout.LayoutParams lm = lp(LLENO, JUSTO, 0); lm.topMargin = dp(6); b.addView(marco, lm);
         TextView pie = texto(t("Así se verán en el partido", "This is how they will look in the game"), 13, GRIS, 400);
         pie.setGravity(Gravity.CENTER); pie.setPadding(0, dp(10), 0, 0); b.addView(pie, lp(LLENO, JUSTO, 0));
+    }
+
+    /* ---- colocar los botones: se arrastran con el dedo; el panel cambia el tamaño del elegido y se aparta solo ---- */
+    private MandoEnPantalla edMando; private String edAntes;
+    private void editor(FrameLayout raiz) {
+        raiz.setBackgroundColor(enJuego() ? 0x4005122F : 0xFF24583A);
+        final MandoEnPantalla m = edMando = new MandoEnPantalla(this);
+        m.config(true, tamBotones / 100f, Math.max(60, opacidad) / 100f); m.posiciones(ini); edAntes = m.retrato();
+        raiz.addView(m, new FrameLayout.LayoutParams(LLENO, LLENO));
+        final LinearLayout p = caja(LinearLayout.VERTICAL); p.setPadding(dp(14), dp(10), dp(14), dp(12)); p.setBackground(fondo(0xF00D2150, 14)); p.setClickable(true);
+        final TextView n = texto("", 14, TEXTO, 600); n.setGravity(Gravity.CENTER); n.setMaxLines(1);
+        p.addView(n, lp(LLENO, dp(24), 0));
+        LinearLayout f = caja(LinearLayout.HORIZONTAL); f.setGravity(Gravity.CENTER);
+        final TextView tam = texto("", 15, TEXTO, 600); tam.setGravity(Gravity.CENTER);
+        final MandoEnPantalla.Pieza[] sel = new MandoEnPantalla.Pieza[1];
+        final Button menos = boton("−", PANEL2, 0xFF26478F, null), mas = boton("+", PANEL2, 0xFF26478F, null);
+        menos.setTextSize(20); mas.setTextSize(20); menos.setContentDescription(t("Más pequeño", "Smaller")); mas.setContentDescription(t("Más grande", "Bigger"));
+        f.addView(menos, lp(dp(64), dp(42), 0)); f.addView(tam, lp(dp(84), JUSTO, 0)); f.addView(mas, lp(dp(64), dp(42), 0));
+        LinearLayout.LayoutParams lf = lp(LLENO, JUSTO, 0); lf.topMargin = dp(4); p.addView(f, lf);
+        LinearLayout g = caja(LinearLayout.HORIZONTAL); g.setGravity(Gravity.CENTER);
+        Button bf = boton(t("Restablecer", "Reset"), PANEL2, 0xFF26478F, null), bc = boton(t("Cancelar", "Cancel"), PANEL2, 0xFF26478F, null), bg = boton(t("Guardar", "Save"), ACENTO, 0xFF1F5FD0, null);
+        for (Button x : new Button[] { bf, bc, bg }) {
+            x.setTextSize(14); x.setPadding(dp(4), 0, dp(4), 0); x.setMaxLines(1);
+            LinearLayout.LayoutParams l = lp(0, dp(40), 1); if (x != bf) l.leftMargin = dp(8); g.addView(x, l);
+        }
+        LinearLayout.LayoutParams lg = lp(LLENO, JUSTO, 0); lg.topMargin = dp(10); p.addView(g, lg);
+        final FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(dp(316), JUSTO, Gravity.CENTER);
+        raiz.addView(p, lp);
+
+        final Runnable pone = () -> {
+            boolean hay = sel[0] != null;
+            n.setText(hay ? nombreDe(sel[0].id) : t("Arrastra un botón para moverlo", "Drag a button to move it"));
+            tam.setText(hay ? Math.round(sel[0].tam * 100) + " %" : "—");
+            for (Button x : new Button[] { menos, mas }) { x.setEnabled(hay); x.setAlpha(hay ? 1f : 0.4f); }
+        };
+        final Runnable aparta = () -> {   /* al centro, abajo o arriba: donde menos botones tape */
+            int W = raiz.getWidth(), H = raiz.getHeight(), w = p.getWidth(), h = p.getHeight(), mejor = 0, mn = 9999, ay = dp(8);
+            if (W == 0 || h == 0) return;
+            int[] arr = { (H - h) / 2, H - h - ay, ay };
+            for (int i = 0; i < 3; i++) { int k = m.tapados((W - w) / 2f, arr[i], (W + w) / 2f, arr[i] + h); if (k < mn) { mn = k; mejor = i; } }
+            p.animate().translationY(arr[mejor] - (H - h) / 2f).setDuration(140);
+        };
+        m.edita(new MandoEnPantalla.AlEditar() {
+            public void elegida(MandoEnPantalla.Pieza q) { sel[0] = q; pone.run(); }
+            public void moviendo(boolean si) { p.setAlpha(si ? 0.3f : 1f); if (!si) aparta.run(); }
+        });
+        menos.setOnClickListener(v -> { if (sel[0] != null) { m.tamano(sel[0], sel[0].tam - 0.1f); pone.run(); aparta.run(); } });
+        mas.setOnClickListener(v -> { if (sel[0] != null) { m.tamano(sel[0], sel[0].tam + 0.1f); pone.run(); aparta.run(); } });
+        bf.setOnClickListener(v -> { m.fabrica(); aparta.run(); });
+        bc.setOnClickListener(v -> ir(CONTROLES));
+        bg.setOnClickListener(v -> guardaEditor());
+        pone.run();
+        raiz.addOnLayoutChangeListener((v, a, b, c, d, e, h, i, j) -> { if (c - a != i - e || d - b != j - h) raiz.post(aparta); });
+    }
+    private void guardaEditor() {
+        edMando.guardaPosiciones(ini);
+        if (guardar()) Toast.makeText(this, t("Botones guardados", "Buttons saved"), Toast.LENGTH_SHORT).show();
+        ir(CONTROLES);
+    }
+    private void salirEditor() {
+        if (edMando == null || edMando.retrato().equals(edAntes)) { ir(CONTROLES); return; }
+        new AlertDialog.Builder(this).setMessage(t("¿Guardar los cambios de los botones?", "Save the button changes?"))
+            .setNegativeButton(t("No guardar", "Don't save"), (q, w) -> ir(CONTROLES))
+            .setPositiveButton(t("Guardar", "Save"), (q, w) -> guardaEditor()).show();
+    }
+    private static String nombreDe(String id) {
+        switch (id) {
+            case "triangulo": return t("Triángulo", "Triangle");
+            case "circulo": return t("Círculo", "Circle");
+            case "cruz": return t("Cruz", "Cross");
+            case "cuadrado": return t("Cuadrado", "Square");
+            case "cruceta": return t("Cruceta", "D-pad");
+            case "palanca_izq": return t("Palanca izquierda", "Left stick");
+            case "palanca_der": return t("Palanca derecha", "Right stick");
+            default: return id.toUpperCase(java.util.Locale.ROOT);
+        }
     }
 
     /* Multijugador en la misma wifi (docs/MULTIJUGADOR.md): el juego trae un modo de conexión directa por IP
@@ -432,10 +586,12 @@ public class OpcionesActivity extends Activity {
                 .setNegativeButton(t("Cancelar", "Cancel"), null)
                 .setPositiveButton(t("Restaurar", "Restore"), (q, w) -> {
                     res = 1; fps = 30; verFps = false; verTemp = true; pano = 0; suavizado = true; sombras = true; jugAlta = true; publico = 0;
-                    botones = true; tamBotones = 100; opacidad = 80;
+                    botones = true; tamBotones = 100; opacidad = 80; MandoEnPantalla.borraPosiciones(ini, this);
                     if (guardar()) Toast.makeText(this, t("Opciones restauradas", "Options restored"), Toast.LENGTH_SHORT).show();
                     pintar();
                 }).show()), dp(150)));
+        c.addView(filaAjuste(t("¿Algo no funciona?", "Something not working?"), t("Manda un informe con tu teléfono, la versión y el último error. Lo ves antes de enviarlo.", "Send a report with your phone, version and last error. You see it before sending."), GRIS,
+            boton(t("Enviar informe", "Send report"), PANEL2, 0xFF26478F, v -> { guardarSiHace(); Informe.ensenar(this, en, textoEstado); }), dp(150)));
         c.addView(filaAjuste(t("Versión", "Version"), null, 0, texto(Actualizacion.instalada(this), 15, GRIS, 400), JUSTO));
         c.getChildAt(c.getChildCount() - 1).setBackground(null);
     }
@@ -469,7 +625,7 @@ public class OpcionesActivity extends Activity {
         LinearLayout v = caja(LinearLayout.HORIZONTAL); v.setGravity(Gravity.CENTER_VERTICAL);
         v.addView(texto(tit, 15, TEXTO, 400), lp(dp(100), JUSTO, 0));
         v.addView(segmento(ops, sel, f, ayuda), lp(0, JUSTO, 1));
-        LinearLayout.LayoutParams l = lp(LLENO, dp(54), 0); v.setLayoutParams(l);
+        LinearLayout.LayoutParams l = lp(LLENO, dp(48), 0); v.setLayoutParams(l);
         return v;
     }
     private View segmento(String[] ops, int sel, AlElegir f, String ayuda) {
@@ -478,7 +634,7 @@ public class OpcionesActivity extends Activity {
         for (int i = 0; i < ops.length; i++) {
             final int k = i;
             Button b = boton(ops[i], PANEL, PANEL2, null); b.setTextSize(14); b.setPadding(dp(4), 0, dp(4), 0); b.setMaxLines(1);
-            b.setOnClickListener(x -> { cambios = true; for (int j = 0; j < bs.length; j++) pinta(bs[j], j == k); explica(ayuda); f.elegido(k); });
+            b.setOnClickListener(x -> { cambio(); for (int j = 0; j < bs.length; j++) pinta(bs[j], j == k); explica(ayuda); f.elegido(k); marcaPerfil(); });
             bs[i] = b; pinta(b, i == sel);
             fila.addView(b, lp(0, dp(38), 1));
         }
@@ -500,7 +656,7 @@ public class OpcionesActivity extends Activity {
         GradientDrawable g = new GradientDrawable(); g.setShape(GradientDrawable.OVAL); g.setColor(Color.WHITE); g.setSize(dp(22), dp(22));
         s.setThumb(g); s.setSplitTrack(false); s.setPadding(dp(11), 0, dp(11), 0);
         s.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
-            public void onProgressChanged(SeekBar sb, int p, boolean u) { cambios = true; f.valor(p + min); n.setText((p + min) + " %"); }
+            public void onProgressChanged(SeekBar sb, int p, boolean u) { cambio(); f.valor(p + min); n.setText((p + min) + " %"); }
             public void onStartTrackingTouch(SeekBar sb) {}
             public void onStopTrackingTouch(SeekBar sb) {}
         });
@@ -515,8 +671,8 @@ public class OpcionesActivity extends Activity {
         GradientDrawable bola = new GradientDrawable(); bola.setShape(GradientDrawable.OVAL); bola.setColor(Color.WHITE); bola.setSize(dp(26), dp(26)); bola.setStroke(dp(6), Color.TRANSPARENT);   /* borde transparente: aire de 3 dp */
         s.setTrackDrawable(pista); s.setThumbDrawable(bola); s.setSwitchMinWidth(dp(46));
         s.setTrackTintList(null); s.setThumbTintList(null);
-        s.setOnCheckedChangeListener((x, c) -> { cambios = true; explica(ayuda); f.marcado(c); });
-        s.setLayoutParams(lp(LLENO, dp(43), 0));
+        s.setOnCheckedChangeListener((x, c) -> { cambio(); explica(ayuda); f.marcado(c); marcaPerfil(); });
+        s.setLayoutParams(lp(LLENO, dp(39), 0));
         return s;
     }
 
@@ -525,7 +681,7 @@ public class OpcionesActivity extends Activity {
     /* Comprueba lo que necesita el juego en la carpeta ProjectBaseball (igual que launcher_android.c). */
     /* Un error al comprobar (p. ej. una carpeta rara en otro móvil) no debe cerrar la app: se enseña y ya. */
     private boolean comprobar() {
-        porPreparar = faltaEboot = false;
+        porPreparar = faltaEboot = ebootMalo = false;
         try { return todoBien = comprobar0(); }
         catch (Throwable e) {
             android.util.Log.e("ProjectBaseball", "comprobar", e);
@@ -564,24 +720,31 @@ public class OpcionesActivity extends Activity {
         todo &= arcOk && claro;
         File elf = new File(Ini.CARPETA + "/eboot.elf");
         String nota = null;
-        if (elf.length() <= 1000000) {   /* sin eboot.elf: convertir un eboot.bin descifrado si está a mano */
-            File bin = Eboot.buscar();
-            boolean binV3K = false;
-            if (bin == null) { Vita3K.buscar(); bin = Vita3K.eboot; binV3K = bin != null; }
-            if (bin != null) {
-                final String origen = binV3K ? "Vita3K" : bin.getName();
+        boolean hayElf = elf.length() > 1000000, elfOk = hayElf && Eboot.compatible(elf);
+        if (!elfOk) {   /* sin eboot.elf, o de otra versión: convertir un eboot.bin descifrado si está a mano */
+            java.util.List<File> bins = Eboot.buscar();
+            Vita3K.buscar();
+            if (Vita3K.eboot != null) bins.add(Vita3K.eboot);
+            for (File bin : bins) {
+                final String origen = bin == Vita3K.eboot ? "Vita3K" : bin.getName();
                 try (FileInputStream in = new FileInputStream(bin)) {
                     String e = Eboot.aElf(Eboot.leer(in), elf, en);
-                    nota = e == null ? t("     ✓ eboot (convertido de " + origen + ")", "     ✓ eboot (converted from " + origen + ")") : "     ✗ " + e;
+                    elfOk = e == null;
+                    ebootMalo = Eboot.noCompatible(en).equals(e);
+                    nota = elfOk ? t("     ✓ eboot (convertido de " + origen + ")", "     ✓ eboot (converted from " + origen + ")") : "     ✗ " + e;
                 } catch (Exception ex) { nota = "     ✗ " + ex; }
-            } else if (Vita3K.ebootCif != null)
+                if (elfOk) break;
+            }
+            if (elfOk) { /* convertido */ }
+            else if (hayElf) { ebootMalo = true; nota = "     ✗ " + Eboot.noCompatible(en); }
+            else if (!bins.isEmpty()) { /* la nota ya dice por qué no vale */ }
+            else if (Vita3K.ebootCif != null)
                 nota = t("     ✗ falta el eboot: en Vita3K mantén pulsado MLB 15 → «Decrypt All SELF» y vuelve aquí",
                          "     ✗ eboot missing: in Vita3K long-press MLB 15 → \"Decrypt All SELF\" and come back");
             else if (Eboot.cifrado() != null)
                 nota = t("     ✗ el eboot.bin está CIFRADO: toca «Elegir eboot.bin» y elige el descifrado de Vita3K",
                          "     ✗ eboot.bin is ENCRYPTED: tap \"Choose eboot.bin\" and pick the decrypted one from Vita3K");
         }
-        boolean elfOk = elf.length() > 1000000;
         sb.append(nota != null && elfOk ? nota : elfOk ? t("     ✓ eboot.elf", "     ✓ eboot.elf")
                   : nota != null ? nota : t("     ✗ falta el eboot: toca «Elegir eboot.bin»", "     ✗ eboot missing: tap \"Choose eboot.bin\""));
         todo &= elfOk;
@@ -623,6 +786,7 @@ public class OpcionesActivity extends Activity {
         ini.setInt("pantalla_tactil", "opacidad", opacidad);
         boolean ok = ini.guardar();
         cambios = false;
+        if (ok && enJuego()) ProjectBaseballActivity.aplicar(ini);
         if (!ok) Toast.makeText(this, t("No pude guardar ProjectBaseball.ini (¿falta el permiso?)", "Couldn't save ProjectBaseball.ini (missing permission?)"), Toast.LENGTH_LONG).show();
         return ok;
     }
@@ -666,7 +830,7 @@ public class OpcionesActivity extends Activity {
         if (!permiso()) { pedirPermiso(); return; }
         guardar();
         if (!comprobar()) {
-            Toast.makeText(this, t("Faltan archivos del juego", "Game files missing"), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, ebootMalo ? t("El eboot no es de la versión 1.01", "The eboot is not version 1.01") : t("Faltan archivos del juego", "Game files missing"), Toast.LENGTH_LONG).show();
             pagina = INICIO; pintar();   /* la portada dice qué falta */
             return;
         }

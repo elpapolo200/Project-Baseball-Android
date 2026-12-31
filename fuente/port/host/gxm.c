@@ -3305,12 +3305,19 @@ static void draw_v3k(Ctx *c, VProg *v, FProg *f, int fv, const uint32_t streams[
  * Antes se leían icount índices: basura más allá del buffer, hasta 65 536
  * vértices convertidos por draw, y los atributos por instancia mal leídos. */
 
+#ifdef __ANDROID__   /* ANDROID p63: si se guardaron opciones con el juego abierto, v = -1 (se vuelve a leer) */
+extern volatile unsigned pb_opc_gen;
+#define PB_RELEE(v) do { static unsigned g_; unsigned n_ = pb_opc_gen; if (g_ != n_) { g_ = n_; (v) = -1; } } while (0)
+#else
+#define PB_RELEE(v) do { } while (0)
+#endif
 #ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (sin público, [android] publico=0) */
 static int pb_sin_publico(Ctx *c, FProg *f) {
     static int on = -1, cada = 10;   /* ANDROID p43: on = 1 sin público, 2 cartón, 0 completo; p50: 3 reducido */
     g_pb_mitad = 0;
     static uint32_t atlas[8]; static int natlas;
     static struct { uint32_t gxp; int8_t es; } cache[512];
+    PB_RELEE(on);
     if (on < 0) {
         extern int launcher_ini_int(const char *section, const char *key, int def);
         const char *e = getenv("PB_PUBLICO");

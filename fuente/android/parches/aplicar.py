@@ -3184,4 +3184,181 @@ void gpu_finish_ligero(void) {"""),
 ('if (!sin_cola) cq_vacia(); }\n    if (!g_ok) return;\n    EnterCriticalSection(&g_cs);\n    for (int k = 0; k < g_nctx; k++) {\n', 'if (completa_en_escena(0x100u)) return; if (!sin_cola) cq_vacia(); }   /* p61 */\n    finish_ligero_impl();\n}\nstatic void finish_ligero_impl(void) {\n    if (!g_ok) return;\n    EnterCriticalSection(&g_cs);\n    for (int k = 0; k < g_nctx; k++) {\n'),
 ])
 
+# 62. Memoria al arrancar: cada escena en vuelo reservaba 16384 + 32768 conjuntos de descriptores (~170 MB por escena en el
+#     Adreno 730, ~1,7 GB con 10) y desde el p55 (conjuntos permanentes) apenas se usan. Ahora empieza con pools pequeños y, si
+#     una escena los llena, crea para ella uno del tamaño de antes: no se pierde ningún dibujo. PB_POOLS_DIV=1 vuelve atrás.
+def r62(ruta, pares):
+    b = open(ruta, 'rb').read(); crlf = b'\r\n' in b; t = b.decode('utf-8').replace('\r\n', '\n')
+    if 'ANDROID p62' in t: return 0
+    for viejo, nuevo_ in pares:
+        if t.count(viejo) != 1: print('p62: no encaja en', ruta, repr(viejo[:60])); return 0
+        t = t.replace(viejo, nuevo_)
+    open(ruta, 'wb').write((t.replace('\n', '\r\n') if crlf else t).encode('utf-8')); return 1
+cambios += r62(os.path.join(raiz, 'host', 'gpu_vk.c'), [
+('    VkDescriptorPool dp2, dp3;\n', '    VkDescriptorPool dp2, dp3;\n    VkDescriptorPool mas[2];   /* ANDROID p62: pool grande, solo si una escena llena el pequeño */\n    uint8_t mas_usado[2];\n'),
+('static VkDescriptorPool g_dpool3, g_dpool3_fijo, g_dpool_dyn;\n', 'static VkDescriptorPool g_dpool3, g_dpool3_fijo, g_dpool_dyn;\nstatic VkResult ds_pide(VkDescriptorSetAllocateInfo *ai, int cual, VkDescriptorSet *s);   /* p62 */\n'),
+('        VkDescriptorPoolSize ps2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 },\n                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 } };\n',
+ '        const char *pd = getenv("PB_POOLS_DIV"); const uint32_t peq = pd && atoi(pd) > 0 && atoi(pd) <= 4096 ? (uint32_t)atoi(pd) : 32u;   /* p62 */\n        VkDescriptorPoolSize ps2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 / peq },\n                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 / peq } };\n'),
+('dp2.maxSets = 16384; dp2.poolSizeCount = 2;', 'dp2.maxSets = 16384 / peq; dp2.poolSizeCount = 2;'),
+('        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { PB_SB_DYN, 32768 },\n                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 } };\n',
+ '        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 / peq }, { PB_SB_DYN, 32768 / peq },\n                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 / peq } };\n'),
+('dp3.maxSets = 32768; dp3.poolSizeCount = 3;', 'dp3.maxSets = 32768 / peq; dp3.poolSizeCount = 3;'),
+('    if (vkAllocateDescriptorSets(g_dev, &ai, sets) != VK_SUCCESS) return;\n', '    if (ds_pide(&ai, 0, sets) != VK_SUCCESS) return;\n'),
+('            if (vkAllocateDescriptorSets(g_dev, &ai, &sets[1]) != VK_SUCCESS) { g_drop_ds++; return; }\n', '            if (ds_pide(&ai, 1, &sets[1]) != VK_SUCCESS) { g_drop_ds++; return; }\n'),
+('        if (vkAllocateDescriptorSets(g_dev, &ai, sets) != VK_SUCCESS) { g_drop_ds++; return; }\n', '        if (ds_pide(&ai, 1, sets) != VK_SUCCESS) { g_drop_ds++; return; }\n'),
+('    vkResetDescriptorPool(g_dev, g_dpool3, 0);\n    g_texset_esc++;\n', """    vkResetDescriptorPool(g_dev, g_dpool3, 0);
+    for (int i = 0; i < 2; i++) if (g_ctx[g_ctx_i].mas_usado[i]) {   /* p62 */
+        vkResetDescriptorPool(g_dev, g_ctx[g_ctx_i].mas[i], 0); g_ctx[g_ctx_i].mas_usado[i] = 0;
+    }
+    g_texset_esc++;
+"""),
+('static VkPipeline pipeline_for_l(const GpuDraw *d, uint16_t vsm, uint16_t fsm, uint8_t nattr, uint8_t v3k, uint16_t uint_mask, uint16_t vlay);\n',
+ """/* p62: conjunto de descriptores de la escena; si el pool pequeño se llena, uno grande para esa escena (cual: 0 = dp2, 1 = dp3). */
+static VkResult ds_pide(VkDescriptorSetAllocateInfo *ai, int cual, VkDescriptorSet *s) {
+    VkResult r = vkAllocateDescriptorSets(g_dev, ai, s);
+    GCtx *c = &g_ctx[g_ctx_i];
+    if (r == VK_SUCCESS || c->mas_usado[cual]) return r;
+    if (!c->mas[cual]) {
+        VkDescriptorPoolSize p2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 } };
+        VkDescriptorPoolSize p3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { PB_SB_DYN, 32768 },
+                                       { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 } };
+        VkDescriptorPoolCreateInfo d = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        d.maxSets = cual ? 32768 : 16384; d.poolSizeCount = cual ? 3 : 2; d.pPoolSizes = cual ? p3 : p2;
+        VkResult q = vkCreateDescriptorPool(g_dev, &d, NULL, &c->mas[cual]);
+        printf("[gpu] pool de descriptores %d ampliado en la escena %d: %d\\n", cual, g_ctx_i, (int)q); fflush(stdout);
+        if (q != VK_SUCCESS) { c->mas[cual] = VK_NULL_HANDLE; return r; }
+    }
+    c->mas_usado[cual] = 1;
+    if (cual) g_dpool3 = c->mas[1]; else g_dpool2 = c->mas[0];   /* el resto de la escena; la siguiente vuelve al pequeño */
+    ai->descriptorPool = c->mas[cual];
+    return vkAllocateDescriptorSets(g_dev, ai, s);
+}
+static VkPipeline pipeline_for_l(const GpuDraw *d, uint16_t vsm, uint16_t fsm, uint8_t nattr, uint8_t v3k, uint16_t uint_mask, uint16_t vlay);
+"""),
+])
+
+# 63. Menú dentro del juego (0.4.0): al guardar opciones con el juego abierto, Java sube pb_opc_gen (stubs_android.c) y cada
+#     sitio que tenía su opción guardada la vuelve a leer. La resolución no destruye nada: las superficies del tamaño anterior
+#     se apartan (pb_ret) y se reutilizan si se vuelve a él. Con el menú abierto el juego y su sonido esperan (pb_pausa_*).
+def r63(ruta, pares):
+    b = open(ruta, 'rb').read(); crlf = b'\r\n' in b; t = b.decode('utf-8').replace('\r\n', '\n')
+    if 'ANDROID p63' in t: return 0
+    for viejo, nuevo_ in pares:
+        if t.count(viejo) != 1: print('p63: no encaja en', ruta, t.count(viejo), repr(viejo[:60])); return 0
+        t = t.replace(viejo, nuevo_)
+    open(ruta, 'wb').write((t.replace('\n', '\r\n') if crlf else t).encode('utf-8')); return 1
+RELEE63 = """#ifdef __ANDROID__   /* ANDROID p63: si se guardaron opciones con el juego abierto, v = -1 (se vuelve a leer) */
+extern volatile unsigned pb_opc_gen;
+#define PB_RELEE(v) do { static unsigned g_; unsigned n_ = pb_opc_gen; if (g_ != n_) { g_ = n_; (v) = -1; } } while (0)
+#else
+#define PB_RELEE(v) do { } while (0)
+#endif
+"""
+cambios += r63(os.path.join(raiz, 'host', 'gpu_vk.c'), [
+('static volatile int32_t g_pres_rect[4];\n', 'static volatile int32_t g_pres_rect[4];\n' + RELEE63),
+('#define MAX_TARGETS  64\n', '#define MAX_TARGETS  112   /* ANDROID p63: 64 + las apartadas de otras dos resoluciones (~10 cada una; se vieron 59 usadas) */\n'),
+('static Target g_targets[MAX_TARGETS];\n', 'static Target g_targets[MAX_TARGETS];\nstatic int g_tgt_n;   /* p63: hasta dónde hay superficies usadas (las búsquedas de cada dibujo no miran más allá) */\n'),
+('        Target *t = &g_targets[i];\n        t->addr = addr; t->w = w;', '        Target *t = &g_targets[i];\n        if (i >= g_tgt_n) g_tgt_n = i + 1;   /* p63 */\n        t->addr = addr; t->w = w;'),
+('    Target *g = NULL;\n    for (int i = 0; i < MAX_TARGETS; i++)\n', '    Target *g = NULL;\n    for (int i = 0; i < g_tgt_n; i++)   /* p63 */\n'),
+('    for (int i = 0; i < MAX_TARGETS; i++) {\n        Target *g = &g_targets[i];\n        if (traza', '    for (int i = 0; i < g_tgt_n; i++) {   /* p63 */\n        Target *g = &g_targets[i];\n        if (traza'),
+('float pb_pano_proporcion(void) {\n    static int on = -1;\n', 'float pb_pano_proporcion(void) {\n    static int on = -1;\n    PB_RELEE(on);\n'),
+('static int sombra_jugadores_on(void) {\n    static int on = -1;\n', 'static int sombra_jugadores_on(void) {\n    static int on = -1;\n    PB_RELEE(on);\n'),
+('    uint32_t pb_ufr; uint16_t pb_nfr; ', '    uint8_t pb_ret;                                           /* ANDROID p63: apartada (es de otra resolución) */\n    uint32_t pb_ufr; uint16_t pb_nfr; '),
+("""static Target *target_for(uint32_t addr, uint32_t w, uint32_t h, int tf) {
+    for (int i = 0; i < MAX_TARGETS; i++)
+        if (g_targets[i].img && g_targets[i].addr == addr && g_targets[i].w == w && g_targets[i].h == h && g_targets[i].tf == tf)
+""", """static Target *target_for(uint32_t addr, uint32_t w, uint32_t h, int tf) {
+    for (int i = 0; i < MAX_TARGETS; i++)
+#ifdef __ANDROID__
+        if (!g_targets[i].pb_ret)   /* p63 */
+#endif
+        if (g_targets[i].img && g_targets[i].addr == addr && g_targets[i].w == w && g_targets[i].h == h && g_targets[i].tf == tf)
+"""),
+("""static int pp_img(PpImg *p, uint32_t w, uint32_t h) {
+    if (p->img && p->w == w && p->h == h) return 1;
+    if (p->img) {
+        vkDeviceWaitIdle(g_dev);
+""", """static int pp_img(PpImg *p, uint32_t w, uint32_t h) {
+    if (p->img && p->w == w && p->h == h) return 1;
+    if (p->img) {
+        vkDeviceWaitIdle(g_dev);
+        if (p == &g_pp_mid) g_pp_mid_bound = VK_NULL_HANDLE;   /* p63: la vista nueva puede salir con el mismo número */
+"""),
+('static void osd_record(VkCommandBuffer cb, VkImage dst) {\n', 'static void osd_record(VkCommandBuffer cb, VkImage dst) {\n    PB_RELEE(g_osd_fps);\n'),
+("""    if (g_pb_fondo == 1) { LeaveCriticalSection(&g_cs); return; }
+""", """    { static unsigned gen; if (gen != pb_opc_gen) { gen = pb_opc_gen; pb_opciones_gpu(); } }   /* p63 */
+    /* p63: al volver a la app la ventana puede nacer con las barras de Android aún puestas (2241x954 en vez de 2316x1080) y
+     * la imagen se quedaba deformada: durante ~10 s se mira si ya mide otra cosa y se rehace. */
+    static int mira;
+    if (g_pb_fondo == 2) mira = 300;
+    else if (g_pb_fondo == 0 && mira > 0 && --mira % 15 == 0 && g_surface && g_swap) {
+        VkSurfaceCapabilitiesKHR sc;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &sc) == VK_SUCCESS && sc.currentExtent.width != UINT32_MAX &&
+            sc.currentExtent.width && sc.currentExtent.height &&
+            (sc.currentExtent.width != g_swap_ext.width || sc.currentExtent.height != g_swap_ext.height)) {
+            printf("[gpu] p63: la ventana ahora mide %ux%u, se rehace\\n", sc.currentExtent.width, sc.currentExtent.height); fflush(stdout);
+            g_pb_fondo_t = SDL_GetTicks() - 1000u; g_pb_fondo = 2;
+        }
+    }
+    if (g_pb_fondo == 1) { LeaveCriticalSection(&g_cs); return; }
+"""),
+("""/* Graba la copia del rótulo a la imagen de la ventana (ya en TRANSFER_DST). */
+""", """#ifdef __ANDROID__   /* p63: opciones del pase final y resolución interna con el juego abierto (hilo GPU, entre fotogramas) */
+static void pb_opciones_gpu(void) {
+    if (g_pp_ok >= 0) g_pp_fxaa = pp_opt("MLB15_SUAVIZADO", "suavizado", 1) ? 1.0f : 0.0f;
+    if (env_cached("MLB15_RESOLUCION") || getenv("PB_RES15")) return;   /* pruebas: manda la variable */
+    int r = launcher_ini_int("video", "resolucion", 1), media = launcher_ini_int("video", "media", 0);
+    uint32_t n = r < 1 ? 1u : r > 4 ? 4u : (uint32_t)r, n2 = n * 2u;
+    if (media && n <= 2) { n = 2u; n2 = 3u; }
+    if (n2 == g_res2) return;
+    ctx_complete_all();
+    vkDeviceWaitIdle(g_dev);
+    int apartadas = 0, vueltas = 0;
+    extern int port_display_is_framebuf(uint32_t addr);
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_targets[i];
+        if (!t->img || !(t->pb_res2 > 2 || pb_res_tamano(t->w, t->h) || port_display_is_framebuf(t->addr))) continue;
+        int fuera = t->pb_res2 != n2;
+        if (fuera == t->pb_ret) continue;
+        t->pb_ret = (uint8_t)fuera; t->drawn = 0; t->stamp = 0; t->dsaddr = 0;   /* al volver a usarse empieza de cero */
+        if (fuera) apartadas++; else vueltas++;
+    }
+    g_res = n; g_res2 = n2;
+    printf("[gpu] p63: resolución interna x%s sin cerrar el juego (%d superficies apartadas, %d reutilizadas)\\n",
+           n2 == 3u ? "1,5" : n == 1 ? "1" : "2", apartadas, vueltas); fflush(stdout);
+}
+#endif
+/* Graba la copia del rótulo a la imagen de la ventana (ya en TRANSFER_DST). */
+"""),
+])
+cambios += r63(os.path.join(raiz, 'host', 'gxm.c'), [
+('#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (sin público, [android] publico=0) */\n', RELEE63 + '#ifdef __ANDROID__   /* ANDROID: parches/aplicar.py (sin público, [android] publico=0) */\n'),
+('    static struct { uint32_t gxp; int8_t es; } cache[512];\n    if (on < 0) {\n        extern int launcher_ini_int(const char *section, const char *key, int def);\n        const char *e = getenv("PB_PUBLICO");\n',
+ '    static struct { uint32_t gxp; int8_t es; } cache[512];\n    PB_RELEE(on);\n    if (on < 0) {\n        extern int launcher_ini_int(const char *section, const char *key, int def);\n        const char *e = getenv("PB_PUBLICO");\n'),
+])
+cambios += r63(os.path.join(raiz, 'host', 'hle_display.c'), [
+('#ifdef __ANDROID__\n    pb_pano_camara(w);   /* p59 */\n#endif\n', """#ifdef __ANDROID__
+    pb_pano_camara(w);   /* p59 */
+    {   /* ANDROID p63: menú dentro del juego */
+        extern void pb_pausa_juego(void); pb_pausa_juego();
+        extern volatile unsigned pb_opc_gen; static unsigned gen;
+        if (gen != pb_opc_gen) {
+            gen = pb_opc_gen;
+            extern int launcher_ini_int(const char *section, const char *key, int def);
+            int m = launcher_ini_int("video", "fps_max", 60);
+            if (!getenv("MLB15_FPS") && m >= 10 && m <= 240) g_fps_limit = (double)m;
+        }
+    }
+#endif
+"""),
+])
+cambios += r63(os.path.join(raiz, 'host', 'hle_audio.c'), [
+('    SDL_QueueAudio(g_dev, tmp, block);\n    r0 = 0;\n', """#ifdef __ANDROID__   /* ANDROID p63: callado mientras el menú dentro del juego está abierto */
+    { extern void pb_pausa_audio(void); pb_pausa_audio(); }
+#endif
+    SDL_QueueAudio(g_dev, tmp, block);
+    r0 = 0;
+"""),
+])
+
 print(f'parches de Android: {cambios} cambios')

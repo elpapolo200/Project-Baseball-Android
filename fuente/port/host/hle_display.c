@@ -341,6 +341,16 @@ static void present(uint32_t base, int w, int h, uint32_t pitch, uint32_t format
 
 #ifdef __ANDROID__
     pb_pano_camara(w);   /* p59 */
+    {   /* ANDROID p63: menú dentro del juego */
+        extern void pb_pausa_juego(void); pb_pausa_juego();
+        extern volatile unsigned pb_opc_gen; static unsigned gen;
+        if (gen != pb_opc_gen) {
+            gen = pb_opc_gen;
+            extern int launcher_ini_int(const char *section, const char *key, int def);
+            int m = launcher_ini_int("video", "fps_max", 60);
+            if (!getenv("MLB15_FPS") && m >= 10 && m <= 240) g_fps_limit = (double)m;
+        }
+    }
 #endif
     maybe_dump();
 

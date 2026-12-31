@@ -27,34 +27,58 @@ import android.view.View;
  * Los botones mandan a SDL la tecla que el port ya entiende ([teclas] de ProjectBaseball.ini):
  *   X = Cruz, C = Círculo, Z = Cuadrado, V = Triángulo, Q = L, E = R, Intro = START,
  *   Mayús. derecha = SELECT, flechas = cruceta.
+ * Cada control tiene su sitio y su tamaño ([pantalla_tactil] pos_<id>=I|D|C,x,y,tamaño %), que se cambian
+ * con el dedo en EditorBotones (edita()). El engranaje de arriba abre el menú dentro del juego.
  * Los toques fuera de los controles pasan al juego como pantalla táctil de la Vita. */
 public class MandoEnPantalla extends View {
     private static final int IZQ = 0, DER = 1, CENTRO = 2;                 /* de dónde se mide la x */
     private static final int G_TRI = 1, G_CIR = 2, G_CRUZ = 3, G_CUAD = 4;  /* símbolo dibujado */
 
-    private static class Boton {
-        String txt; int tecla, color, glifo, ancla; float ax, ay, fr;       /* posición y radio en fracción del alto */
+    /* Un control que se puede mover y cambiar de tamaño: posición y radio en fracción del alto, x desde su ancla */
+    static class Pieza {
+        final String id; int ancla; float ax, ay, fr, tam = 1f;
+        private final int ancla0; private final float ax0, ay0;             /* como viene de fábrica */
+        Pieza(String id, int ancla, float x, float y, float r) { this.id = id; this.ancla = ancla0 = ancla; ax = ax0 = x; ay = ay0 = y; fr = r; }
+        void fabrica() { ancla = ancla0; ax = ax0; ay = ay0; tam = 1f; }
+        boolean movida() { return ancla != ancla0 || Math.abs(ax - ax0) > 0.0006f || Math.abs(ay - ay0) > 0.0006f || Math.abs(tam - 1f) > 0.004f; }
+        void lee(String v) {   /* "D,0.2150,0.4200,100" */
+            fabrica();
+            if (v == null || v.isEmpty()) return;
+            try {
+                String[] p = v.split(",");
+                int a = p[0].trim().equals("I") ? IZQ : p[0].trim().equals("D") ? DER : CENTRO;
+                float x = Float.parseFloat(p[1].trim()), y = Float.parseFloat(p[2].trim()), t = Float.parseFloat(p[3].trim()) / 100f;
+                if (!(Math.abs(x) < 3f && y >= 0f && y <= 1f && t > 0f)) return;
+                ancla = a; ax = x; ay = y; tam = Math.max(TAM_MIN, Math.min(TAM_MAX, t));
+            } catch (Exception e) { fabrica(); }
+        }
+        String escribe() { return !movida() ? "" : String.format(java.util.Locale.US, "%s,%.4f,%.4f,%d", ancla == IZQ ? "I" : ancla == DER ? "D" : "C", ax, ay, Math.round(tam * 100)); }
+    }
+    static final float TAM_MIN = 0.5f, TAM_MAX = 2f;
+    private static class Boton extends Pieza {
+        String txt; int tecla, color, glifo;
         boolean pildora, pulsado; float anim; int dedo = -1;
-        Boton(String t, int k, int ancla, float x, float y, float r, int c, int g, boolean pil) {
-            txt = t; tecla = k; this.ancla = ancla; ax = x; ay = y; fr = r; color = c; glifo = g; pildora = pil;
+        Boton(String id, String t, int k, int ancla, float x, float y, float r, int c, int g, boolean pil) {
+            super(id, ancla, x, y, r); txt = t; tecla = k; color = c; glifo = g; pildora = pil;
         }
     }
-    private static class Palanca {
-        int cual, ancla; float ax, ay, fr; int[] teclas; String txt;
+    private static class Palanca extends Pieza {
+        int cual; int[] teclas; String txt;
         float bx, by; boolean movida;                                       /* base bajo el dedo (px) */
         float dx, dy, anim; int dedo = -1; boolean[] dir = new boolean[4];
-        Palanca(int cual, int ancla, float x, float y, float r, int[] k, String t) {
-            this.cual = cual; this.ancla = ancla; ax = x; ay = y; fr = r; teclas = k; txt = t;
+        Palanca(String id, int cual, int ancla, float x, float y, float r, int[] k, String t) {
+            super(id, ancla, x, y, r); this.cual = cual; teclas = k; txt = t;
         }
     }
 
     private static final int C_TRI = 0xFF4DE3B7, C_CIR = 0xFFFF6B6B, C_CRUZ = 0xFF6FA8FF, C_CUAD = 0xFFF291D8,
                              C_NEUTRO = 0xFFE8EEF7, C_ACENTO = 0xFFFFC94A;
     private final Boton[] b;
-    private final Boton ocultar;
+    private final Boton ocultar, menu;
+    private final Pieza[] piezas;                                            /* todo lo que se puede mover */
     private final Palanca[] pal;
     /* cruceta */
-    private final float cax = 0.205f, cay = 0.655f, cfr = 0.135f;
+    private final Pieza cruceta = new Pieza("cruceta", IZQ, 0.205f, 0.655f, 0.135f);
     private int cruDedo = -1; private final boolean[] cru = new boolean[4]; private final float[] cruAnim = new float[4];
     private static final int[] CRU_TECLA = { KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN, KeyEvent.KEYCODE_DPAD_LEFT, KeyEvent.KEYCODE_DPAD_RIGHT };
 
@@ -70,6 +94,30 @@ public class MandoEnPantalla extends View {
 
     /* Desde la pantalla de opciones: mostrar al empezar, tamaño (0,7-1,4) y opacidad (0,2-1). */
     public void config(boolean mostrar, float escala, float opacidad) { visible = mostrar; esc = escala; setAlpha(opacidad); invalidate(); }
+    /* Sitio y tamaño de cada control, los guardados en ProjectBaseball.ini. */
+    public void posiciones(Ini ini) { for (Pieza q : piezas) q.lee(ini.get("pantalla_tactil", "pos_" + q.id, "")); invalidate(); }
+    public void guardaPosiciones(Ini ini) {
+        for (Pieza q : piezas) {
+            String v = q.escribe();
+            if (!v.isEmpty() || !ini.get("pantalla_tactil", "pos_" + q.id, "").isEmpty()) ini.set("pantalla_tactil", "pos_" + q.id, v);
+        }
+    }
+    static void borraPosiciones(Ini ini, Context c) { MandoEnPantalla m = new MandoEnPantalla(c); m.guardaPosiciones(ini); }
+    /* Todo lo de [pantalla_tactil], también con el juego abierto. Si «Botones en pantalla» no ha cambiado se
+     * respeta que el jugador los haya escondido con el botón de arriba. */
+    private int mostrarIni = -1;
+    public void aplica(Ini ini) {
+        int m = ini.getInt("pantalla_tactil", "botones", 1) != 0 ? 1 : 0;
+        boolean v = m == mostrarIni ? visible : m != 0;
+        mostrarIni = m;
+        config(v, ini.getInt("pantalla_tactil", "tamano", 100) / 100f, Math.max(20, Math.min(100, ini.getInt("pantalla_tactil", "opacidad", 80))) / 100f);
+        vibracion(ini.getInt("pantalla_tactil", "vibracion", 1) != 0);
+        recorrido(ini.getInt("pantalla_tactil", "recorrido", 100));
+        posiciones(ini);
+        ultimoToque = System.currentTimeMillis();
+    }
+    private Runnable alMenu;
+    public void alMenu(Runnable f) { alMenu = f; }
     /* Muestra pequeña en el menú (Controles): ni responde al dedo ni se atenúa. */
     private boolean muestra;
     public void muestra() { muestra = true; }
@@ -80,21 +128,25 @@ public class MandoEnPantalla extends View {
     public MandoEnPantalla(Context c) {
         super(c);
         b = new Boton[] {
-            new Boton("", KeyEvent.KEYCODE_V, DER, 0.215f, 0.420f, 0.070f, C_TRI,  G_TRI,  false),
-            new Boton("", KeyEvent.KEYCODE_C, DER, 0.095f, 0.300f, 0.070f, C_CIR,  G_CIR,  false),
-            new Boton("", KeyEvent.KEYCODE_X, DER, 0.215f, 0.180f, 0.070f, C_CRUZ, G_CRUZ, false),
-            new Boton("", KeyEvent.KEYCODE_Z, DER, 0.335f, 0.300f, 0.070f, C_CUAD, G_CUAD, false),
-            new Boton("L", KeyEvent.KEYCODE_Q, IZQ, 0.135f, 0.925f, 0.058f, C_NEUTRO, 0, true),
-            new Boton("R", KeyEvent.KEYCODE_E, DER, 0.135f, 0.925f, 0.058f, C_NEUTRO, 0, true),
+            new Boton("triangulo", "", KeyEvent.KEYCODE_V, DER, 0.215f, 0.420f, 0.070f, C_TRI,  G_TRI,  false),
+            new Boton("circulo", "", KeyEvent.KEYCODE_C, DER, 0.095f, 0.300f, 0.070f, C_CIR,  G_CIR,  false),
+            new Boton("cruz", "", KeyEvent.KEYCODE_X, DER, 0.215f, 0.180f, 0.070f, C_CRUZ, G_CRUZ, false),
+            new Boton("cuadrado", "", KeyEvent.KEYCODE_Z, DER, 0.335f, 0.300f, 0.070f, C_CUAD, G_CUAD, false),
+            new Boton("l", "L", KeyEvent.KEYCODE_Q, IZQ, 0.135f, 0.925f, 0.058f, C_NEUTRO, 0, true),
+            new Boton("r", "R", KeyEvent.KEYCODE_E, DER, 0.135f, 0.925f, 0.058f, C_NEUTRO, 0, true),
             /* en las esquinas de abajo, sobre las franjas negras: en el centro tapaban las pestañas del menú del juego */
-            new Boton("SELECT", KeyEvent.KEYCODE_SHIFT_RIGHT, IZQ, 0.115f, 0.052f, 0.036f, C_NEUTRO, 0, true),
-            new Boton("START",  KeyEvent.KEYCODE_ENTER,       DER, 0.115f, 0.052f, 0.036f, C_NEUTRO, 0, true),
+            new Boton("select", "SELECT", KeyEvent.KEYCODE_SHIFT_RIGHT, IZQ, 0.115f, 0.052f, 0.036f, C_NEUTRO, 0, true),
+            new Boton("start", "START",  KeyEvent.KEYCODE_ENTER,       DER, 0.115f, 0.052f, 0.036f, C_NEUTRO, 0, true),
         };
-        ocultar = new Boton("", 0, CENTRO, 0f, 0.945f, 0.034f, C_NEUTRO, 0, false);
+        ocultar = new Boton("", "", 0, CENTRO, -0.055f, 0.945f, 0.034f, C_NEUTRO, 0, false);
+        menu = new Boton("", "", 0, CENTRO, 0.055f, 0.945f, 0.034f, C_NEUTRO, 0, false);
         pal = new Palanca[] {
-            new Palanca(0, IZQ, 0.215f, 0.255f, 0.125f, new int[] { KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_D }, "L"),
-            new Palanca(1, DER, 0.300f, 0.700f, 0.105f, new int[] { KeyEvent.KEYCODE_I, KeyEvent.KEYCODE_K, KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_L }, "R"),
+            new Palanca("palanca_izq", 0, IZQ, 0.215f, 0.255f, 0.125f, new int[] { KeyEvent.KEYCODE_W, KeyEvent.KEYCODE_S, KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_D }, "L"),
+            new Palanca("palanca_der", 1, DER, 0.300f, 0.700f, 0.105f, new int[] { KeyEvent.KEYCODE_I, KeyEvent.KEYCODE_K, KeyEvent.KEYCODE_J, KeyEvent.KEYCODE_L }, "R"),
         };
+        piezas = new Pieza[b.length + 3];
+        System.arraycopy(b, 0, piezas, 0, b.length);
+        piezas[b.length] = cruceta; piezas[b.length + 1] = pal[0]; piezas[b.length + 2] = pal[1];
         p.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
         p.setStrokeCap(Paint.Cap.ROUND); p.setStrokeJoin(Paint.Join.ROUND);
         ultimoToque = System.currentTimeMillis();
@@ -104,7 +156,8 @@ public class MandoEnPantalla extends View {
     /* ---- geometría ---- */
     private float X(int ancla, float ax) { float h = getHeight(), w = getWidth(); return ancla == IZQ ? ax * h : ancla == DER ? w - ax * h : w * 0.5f + ax * h; }
     private float Y(float ay) { return getHeight() * (1f - ay); }
-    private float R(float fr) { return fr * getHeight() * esc; }
+    private float R(Pieza q) { return q.fr * getHeight() * esc * q.tam; }
+    private float R0(Pieza q) { return q.fr * getHeight(); }                 /* los dos de arriba no cambian de tamaño */
     private float casaX(Palanca s) { return X(s.ancla, s.ax); }
     private float casaY(Palanca s) { return Y(s.ay); }
 
@@ -130,7 +183,8 @@ public class MandoEnPantalla extends View {
         if (Math.abs(meta - presencia) > 0.01f) { presencia += (meta - presencia) * Math.min(1f, dt * (meta > presencia ? 14f : 3f)); moviendo = true; } else presencia = meta;
 
         moviendo |= anima(ocultar, paso);
-        dibujaOcultar(c);
+        dibujaOcultar(c); dibujaMenu(c);
+        if (sel != null) dibujaSeleccion(c);
         if (visible) {
             for (Boton o : b) { moviendo |= anima(o, paso); if (o.pildora) dibujaPildora(c, o); else dibujaAccion(c, o); }
             for (int i = 0; i < 4; i++) { float m = cru[i] ? 1f : 0f; if (Math.abs(m - cruAnim[i]) > 0.01f) { cruAnim[i] += (m - cruAnim[i]) * paso; moviendo = true; } else cruAnim[i] = m; }
@@ -163,7 +217,7 @@ public class MandoEnPantalla extends View {
         p.setColor(tinte(a > 0.5f ? 0xFFFFFFFF : color, at((int) (120 + 110 * a)))); c.drawCircle(x, y, r, p);
     }
     private void dibujaAccion(Canvas c, Boton o) {
-        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R(o.fr) * (1f + 0.13f * o.anim);
+        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R(o) * (1f + 0.13f * o.anim);
         cristal(c, x, y, r, o.color, o.anim);
         p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(r * 0.115f);
         p.setColor(tinte(o.anim > 0.5f ? 0xFFFFFFFF : o.color, at(235)));
@@ -178,7 +232,7 @@ public class MandoEnPantalla extends View {
         }
     }
     private void dibujaPildora(Canvas c, Boton o) {
-        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R(o.fr) * (1f + 0.10f * o.anim);
+        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R(o) * (1f + 0.10f * o.anim);
         float mw = r * (o.txt.length() > 1 ? 2.25f : 1.75f);
         rect.set(x - mw, y - r, x + mw, y + r);
         p.setStyle(Paint.Style.FILL); p.setColor(Color.argb(at(96), 14, 18, 26)); c.drawRoundRect(rect, r, r, p);
@@ -193,14 +247,24 @@ public class MandoEnPantalla extends View {
     }
     private void dibujaOcultar(Canvas c) {   /* interruptor para esconder el mando: tres rayitas / un punto */
         Boton o = ocultar;
-        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R(o.fr) * (1f + 0.12f * o.anim);
+        float x = X(o.ancla, o.ax), y = Y(o.ay), r = R0(o) * (1f + 0.12f * o.anim);
         p.setStyle(Paint.Style.FILL); p.setColor(Color.argb(at(80), 14, 18, 26)); c.drawCircle(x, y, r, p);
         p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(Math.max(2f, r * 0.10f)); p.setColor(tinte(C_NEUTRO, at(170)));
         if (visible) { for (int i = -1; i <= 1; i++) c.drawLine(x - r * 0.42f, y + i * r * 0.30f, x + r * 0.42f, y + i * r * 0.30f, p); }
         else { c.drawCircle(x, y, r * 0.42f, p); p.setStyle(Paint.Style.FILL); c.drawCircle(x, y, r * 0.14f, p); }
     }
+    private void dibujaMenu(Canvas c) {   /* engranaje: abre el menú dentro del juego */
+        float x = X(menu.ancla, menu.ax), y = Y(menu.ay), r = R0(menu), g = r * 0.34f;
+        p.setStyle(Paint.Style.FILL); p.setColor(Color.argb(at(80), 14, 18, 26)); c.drawCircle(x, y, r, p);
+        p.setStyle(Paint.Style.STROKE); p.setColor(tinte(C_NEUTRO, at(170))); p.setStrokeWidth(Math.max(2f, r * 0.13f));
+        for (int i = 0; i < 8; i++) {
+            float k = (float) (Math.PI * i / 4), cx = (float) Math.cos(k), sy = (float) Math.sin(k);
+            c.drawLine(x + cx * g * 1.15f, y + sy * g * 1.15f, x + cx * g * 1.62f, y + sy * g * 1.62f, p);
+        }
+        p.setStrokeWidth(Math.max(2f, r * 0.10f)); c.drawCircle(x, y, g, p);
+    }
     private void dibujaCruceta(Canvas c) {
-        float x = X(IZQ, cax), y = Y(cay), r = R(cfr), br = r * 0.36f, red = br * 0.42f;
+        float x = X(cruceta.ancla, cruceta.ax), y = Y(cruceta.ay), r = R(cruceta), br = r * 0.36f, red = br * 0.42f;
         camino.rewind();
         rect.set(x - br, y - r, x + br, y + r); camino.addRoundRect(rect, red, red, Path.Direction.CW);
         rect.set(x - r, y - br, x + r, y + br); camino.addRoundRect(rect, red, red, Path.Direction.CW);
@@ -225,7 +289,7 @@ public class MandoEnPantalla extends View {
         }
     }
     private void dibujaPalanca(Canvas c, Palanca s) {
-        float hx = s.movida ? s.bx : casaX(s), hy = s.movida ? s.by : casaY(s), r = R(s.fr), a = s.anim;
+        float hx = s.movida ? s.bx : casaX(s), hy = s.movida ? s.by : casaY(s), r = R(s), a = s.anim;
         p.setStyle(Paint.Style.FILL); p.setColor(Color.argb(at((int) (58 + 30 * a)), 14, 18, 26)); c.drawCircle(hx, hy, r, p);
         p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(Math.max(2f, r * 0.03f));
         p.setColor(tinte(C_NEUTRO, at((int) (85 + 90 * a)))); c.drawCircle(hx, hy, r, p);
@@ -258,7 +322,7 @@ public class MandoEnPantalla extends View {
         if (!visible) return null;
         Boton mejor = null; float md = 0;
         for (Boton o : b) {
-            float dx = x - X(o.ancla, o.ax), dy = y - Y(o.ay), r = R(o.fr);
+            float dx = x - X(o.ancla, o.ax), dy = y - Y(o.ay), r = R(o);
             if (o.pildora) { float mw = r * (o.txt.length() > 1 ? 2.25f : 1.75f) + r * 0.5f, mh = r * 1.6f; if (Math.abs(dx) > mw || Math.abs(dy) > mh) continue; }
             else if (dx * dx + dy * dy > r * r * 1.32f * 1.32f) continue;
             float dd = dx * dx + dy * dy;
@@ -266,11 +330,11 @@ public class MandoEnPantalla extends View {
         }
         return mejor;
     }
-    private boolean enOcultar(float x, float y) { float dx = x - X(ocultar.ancla, ocultar.ax), dy = y - Y(ocultar.ay), r = R(ocultar.fr) * 1.6f; return dx * dx + dy * dy <= r * r; }
-    private boolean enCruceta(float x, float y) { if (!visible) return false; float dx = x - X(IZQ, cax), dy = y - Y(cay), r = R(cfr) * 1.18f; return dx * dx + dy * dy <= r * r; }
+    private boolean enArriba(Boton o, float x, float y) { float dx = x - X(o.ancla, o.ax), dy = y - Y(o.ay), r = R0(o) * 1.6f; return dx * dx + dy * dy <= r * r; }
+    private boolean enCruceta(float x, float y) { if (!visible) return false; float dx = x - X(cruceta.ancla, cruceta.ax), dy = y - Y(cruceta.ay), r = R(cruceta) * 1.18f; return dx * dx + dy * dy <= r * r; }
     private Palanca palancaEn(float x, float y) {
         if (!visible) return null;
-        for (Palanca s : pal) { if (s.dedo >= 0) continue; float dx = x - casaX(s), dy = y - casaY(s), r = R(s.fr) * 1.55f; if (dx * dx + dy * dy <= r * r) return s; }
+        for (Palanca s : pal) { if (s.dedo >= 0) continue; float dx = x - casaX(s), dy = y - casaY(s), r = R(s) * 1.55f; if (dx * dx + dy * dy <= r * r) return s; }
         return null;
     }
 
@@ -278,7 +342,7 @@ public class MandoEnPantalla extends View {
     private void suelta(Boton o) { o.dedo = -1; if (o.pulsado) { o.pulsado = false; tecla(o.tecla, false); } }
 
     private void mueveCruceta(float x, float y) {
-        float dx = x - X(IZQ, cax), dy = y - Y(cay), r = R(cfr), l = (float) Math.sqrt(dx * dx + dy * dy);
+        float dx = x - X(cruceta.ancla, cruceta.ax), dy = y - Y(cruceta.ay), r = R(cruceta), l = (float) Math.sqrt(dx * dx + dy * dy);
         boolean[] n = new boolean[4];
         if (l > r * 0.20f) {   /* 8 direcciones: cada eje se activa si pesa lo bastante */
             float ux = dx / l, uy = dy / l;
@@ -291,7 +355,7 @@ public class MandoEnPantalla extends View {
     private void sueltaCruceta() { for (int i = 0; i < 4; i++) if (cru[i]) { tecla(CRU_TECLA[i], false); cru[i] = false; } cruDedo = -1; }
 
     private void empiezaPalanca(Palanca s, int id, float x, float y) {
-        float hx = casaX(s), hy = casaY(s), r = R(s.fr), dx = x - hx, dy = y - hy;
+        float hx = casaX(s), hy = casaY(s), r = R(s), dx = x - hx, dy = y - hy;
         s.dedo = id;
         if (dx * dx + dy * dy > r * r * 0.55f * 0.55f) {   /* el dedo cayó fuera del centro: la base va bajo el dedo */
             float w = getWidth(), h = getHeight();
@@ -304,7 +368,7 @@ public class MandoEnPantalla extends View {
         /* Recorrido largo y curva suave: antes la palanca llegaba a tope con solo ~7 mm de pulgar y sin
          * curva, y apuntar (el lanzamiento) se sentía de todo o nada. Ahora hace falta ~1,5 veces el radio
          * para llegar a tope ([pantalla_tactil] recorrido, en %) y cerca del centro responde más fino. */
-        float hx = s.movida ? s.bx : casaX(s), hy = s.movida ? s.by : casaY(s), r = R(s.fr) * recorrido;
+        float hx = s.movida ? s.bx : casaX(s), hy = s.movida ? s.by : casaY(s), r = R(s) * recorrido;
         float dx = (x - hx) / r, dy = (y - hy) / r, l = (float) Math.sqrt(dx * dx + dy * dy);
         if (l > 1f) { dx /= l; dy /= l; l = 1f; }
         s.dx = dx; s.dy = dy;
@@ -322,15 +386,80 @@ public class MandoEnPantalla extends View {
         for (int i = 0; i < 4; i++) if (n[i] != s.dir[i]) { tecla(s.teclas[i], n[i]); s.dir[i] = n[i]; }
     }
 
+    /* ---- edición: arrastrar para mover (EditorBotones pone los mandos de tamaño) ---- */
+    interface AlEditar { void elegida(Pieza q); void moviendo(boolean si); }
+    private AlEditar alEditar; private Pieza sel; private int selDedo = -1; private float selDx, selDy;
+    void edita(AlEditar f) { alEditar = f; muestra = true; visible = true; invalidate(); }
+    private float mitadAncho(Pieza q) { return q instanceof Boton && ((Boton) q).pildora ? R(q) * (((Boton) q).txt.length() > 1 ? 2.25f : 1.75f) : R(q); }
+    private void pon(Pieza q, float x, float y) {   /* siempre entera dentro de la pantalla; x se mide desde el borde más cercano */
+        float w = getWidth(), h = getHeight(), mw = Math.min(mitadAncho(q), w * 0.5f), mh = Math.min(R(q), h * 0.5f);
+        if (w <= 0 || h <= 0) return;
+        x = Math.max(mw, Math.min(w - mw, x)); y = Math.max(mh, Math.min(h - mh, y));
+        q.ancla = x < w * 0.5f ? IZQ : DER;
+        q.ax = (q.ancla == IZQ ? x : w - x) / h; q.ay = 1f - y / h;
+    }
+    void tamano(Pieza q, float t) {
+        q.tam = Math.max(TAM_MIN, Math.min(TAM_MAX, t)); pon(q, X(q.ancla, q.ax), Y(q.ay)); invalidate();
+    }
+    String retrato() { StringBuilder x = new StringBuilder(); for (Pieza q : piezas) x.append(q.escribe()).append(";"); return x.toString(); }
+    void fabrica() { for (Pieza q : piezas) q.fabrica(); sel = null; if (alEditar != null) alEditar.elegida(null); invalidate(); }
+    /* cuántos controles tapa un rectángulo (para apartar el panel del editor); el elegido cuenta más */
+    int tapados(float izq, float arr, float der, float aba) {
+        int n = 0;
+        for (Pieza q : piezas) {
+            float x = X(q.ancla, q.ax), y = Y(q.ay), mw = mitadAncho(q), mh = R(q);
+            if (x + mw > izq && x - mw < der && y + mh > arr && y - mh < aba) n += q == sel ? 4 : 1;
+        }
+        return n;
+    }
+    private Pieza piezaEn(float x, float y) {
+        Pieza mejor = null; float md = 0;
+        for (Pieza q : piezas) {
+            float dx = Math.abs(x - X(q.ancla, q.ax)), dy = Math.abs(y - Y(q.ay)), mw = mitadAncho(q), mh = R(q), aire = getHeight() * 0.02f;
+            if (dx > mw + aire || dy > mh + aire) continue;
+            float d = dx * dx / (mw * mw) + dy * dy / (mh * mh);
+            if (mejor == null || d < md) { mejor = q; md = d; }
+        }
+        return mejor;
+    }
+    private void dibujaSeleccion(Canvas c) {
+        float x = X(sel.ancla, sel.ax), y = Y(sel.ay), a = getHeight() * 0.014f, mw = mitadAncho(sel) + a, mh = R(sel) + a;
+        rect.set(x - mw, y - mh, x + mw, y + mh);
+        p.setStyle(Paint.Style.FILL); p.setColor(tinte(C_ACENTO, 40)); c.drawRoundRect(rect, a * 2f, a * 2f, p);
+        p.setStyle(Paint.Style.STROKE); p.setStrokeWidth(Math.max(3f, getHeight() * 0.004f)); p.setColor(C_ACENTO); c.drawRoundRect(rect, a * 2f, a * 2f, p);
+    }
+    private boolean tocaEdicion(MotionEvent e) {
+        int i = e.getActionIndex(), id = e.getPointerId(i);
+        switch (e.getActionMasked()) {
+            case MotionEvent.ACTION_DOWN: {
+                Pieza q = piezaEn(e.getX(i), e.getY(i));
+                sel = q; alEditar.elegida(q);
+                if (q != null) { selDedo = id; selDx = X(q.ancla, q.ax) - e.getX(i); selDy = Y(q.ay) - e.getY(i); toque(); }
+                break;
+            }
+            case MotionEvent.ACTION_MOVE: {
+                int k = selDedo < 0 ? -1 : e.findPointerIndex(selDedo);
+                if (k >= 0 && sel != null) { pon(sel, e.getX(k) + selDx, e.getY(k) + selDy); alEditar.moviendo(true); }
+                break;
+            }
+            case MotionEvent.ACTION_POINTER_UP: if (id != selDedo) break;   /* sigue abajo: se soltó el dedo que movía */
+            case MotionEvent.ACTION_UP: case MotionEvent.ACTION_CANCEL: selDedo = -1; alEditar.moviendo(false); break;
+        }
+        invalidate();
+        return true;
+    }
+
     @Override
     public boolean onTouchEvent(MotionEvent e) {
+        if (alEditar != null) return tocaEdicion(e);
         if (muestra) return false;
         int a = e.getActionMasked(), i = e.getActionIndex(), id = e.getPointerId(i);
         boolean usado = false;
         switch (a) {
             case MotionEvent.ACTION_DOWN: case MotionEvent.ACTION_POINTER_DOWN: {
                 float x = e.getX(i), y = e.getY(i);
-                if (enOcultar(x, y)) {
+                if (alMenu != null && enArriba(menu, x, y)) { toque(); sueltaTodo(); invalidate(); alMenu.run(); return true; }
+                if (enArriba(ocultar, x, y)) {
                     visible = !visible; toque();
                     if (!visible) sueltaTodo();
                     ultimoToque = System.currentTimeMillis(); invalidate(); return true;
@@ -371,7 +500,7 @@ public class MandoEnPantalla extends View {
         for (Boton o : b) if (o.pulsado) return true;
         return false;
     }
-    private void sueltaTodo() {
+    void sueltaTodo() {
         if (cruDedo >= 0) sueltaCruceta();
         for (Palanca s : pal) if (s.dedo >= 0) sueltaPalanca(s);
         for (Boton o : b) suelta(o);

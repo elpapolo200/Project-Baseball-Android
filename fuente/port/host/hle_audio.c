@@ -100,6 +100,9 @@ void vita_hle_sceAudioOutOutput(void) {
 #else
     while (SDL_GetQueuedAudioSize(g_dev) > block * 4) Sleep(1);
 #endif
+#ifdef __ANDROID__   /* ANDROID p63: callado mientras el menú dentro del juego está abierto */
+    { extern void pb_pausa_audio(void); pb_pausa_audio(); }
+#endif
     SDL_QueueAudio(g_dev, tmp, block);
     r0 = 0;
 }

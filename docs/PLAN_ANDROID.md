@@ -748,3 +748,71 @@ imagen llena la pantalla y se ve más campo a los lados, sin estirar ni recortar
 - Se guarda al volver a la portada, al salir de la app y al tocar JUGAR. Atrás vuelve a la portada.
 - Portada: `res/drawable-nodpi/portada.webp` (= `docs/logo_original.webp`). Sin barra de navegación y usando también la zona de la cámara.
 - Probado en el S22: guardar, inglés, restaurar, código no válido, sin eboot, 640x360 dp simulado y JUGAR hasta el menú del juego.
+
+### Eboot de otra versión: se comprueba antes de preparar (0.4.0, 2026-12-28)
+
+- Aviso de un jugador (issue 1 de GitHub): «lld: 1 (... vita_func_81B078C8 failed: symbol not defined)» al preparar.
+- El port solo vale para el ejecutable de **PCSA00511 con la actualización 1.01**. Con otro, la preparación llegaba hasta el
+  enlazado (~25 min) y fallaba ahí. Mensaje reproducido en el PC enlazando sin esa función. Que el suyo sea el 1.00 es lo más
+  probable, no está confirmado.
+- `Eboot.compatible()`: forma de los dos segmentos y CRC de dos funciones. No mira el archivo entero (la cabecera cambia según el
+  descifrador). La portada dice «El eboot no es de la versión 1.01», ofrece «Elegir eboot.bin» y no deja empezar.
+- Un eboot equivocado ya no pisa el bueno, y si el guardado no vale se busca otro en ProjectBaseball/, PCSA00511/ y Vita3K.
+- La huella de `libjuego.txt` usa `GENERADOR` (3) en vez del versionCode: al pasar de la 0.3.0 a la 0.4.0 no hay que preparar otra vez.
+- Probado en el PC con `Eboot.java` (9 casos) y en el S22: aviso con un eboot alterado, JUGAR no empieza, se recupera solo si hay un
+  eboot.bin bueno al lado, la huella de la 0.3.0 sigue valiendo y el juego abre a 30 FPS. Sin probar con un eboot 1.00 de verdad.
+
+### Perfiles gráficos y «Enviar informe» (0.4.0, 2026-12-28)
+
+- **Perfiles** (Gráficos, `PERFIL` en `OpcionesActivity`): Ahorro (x1, sin suavizado, sombras ni jugadores en alta, sin público), Equilibrado
+  (los valores de fábrica) y Calidad (x2, todo encendido, público de cartón). Los tres a 30 FPS. No tocan 16:9 / panorámica ni los avisos de
+  FPS y temperatura. No se guarda nada nuevo en el ini: el perfil marcado se deduce de las opciones; si no coincide, ninguno.
+- **Informe** (`Informe.java`): en Ajustes, en el aviso de cierre y en «No se pudo preparar el juego». Lleva versión, teléfono, RAM, espacio, opciones,
+  estado de los archivos, último error de preparación, último cierre y el final de `datos/arranque.txt`. Tapa las IP.
+  - La app no envía nada: abre `issues/new` de GitHub ya escrito (lo publica el jugador) o el menú de compartir.
+  - Límite de la dirección: 3800 letras. Medido: con 5000 GitHub responde error 500 a quien no ha iniciado sesión; con 4000, bien. Si no
+    cabe se quitan primero las líneas más viejas del registro.
+- **Medido** (S22 Ultra, 60 s de partido): perfil Calidad a 29,1 FPS de media, 1,58 núcleos de CPU, GPU al 71 %, piel 38,6 °C al final.
+  Hay algún tirón suelto (0-5,6 % de las fotos según el tramo). Ahorro y Equilibrado no se midieron en partido esta vez.
+
+### Memoria: descriptores más pequeños (parche 62, 0.4.0, 2026-12-31)
+
+- Aviso de un jugador (Xiaomi 24115RA8EG, Adreno 810, 1884 MB disponibles, v0.3.0): Android lo cerraba por falta de memoria al arrancar.
+- Cada una de las 10 escenas en vuelo reservaba 16384 + 32768 conjuntos de descriptores (~165 MB en el Adreno 730). Desde el p55
+  (conjuntos permanentes) casi no se usan. Ahora los pools son 32 veces menores; si una escena los llena, `ds_pide()` crea para ella
+  uno del tamaño antiguo. `PB_POOLS_DIV=1` en `entorno.txt` vuelve atrás; hasta 4096 los hace más pequeños, para pruebas.
+- **Medido** (S22 Ultra): arranque 3140 -> 1499 MB; partido 3797 -> 2164 MB a 30,0 FPS; con x2, público completo y todo activado, 2251 MB
+  a 30,0 FPS. Sin dibujos descartados.
+- `MLB15_ESCENAS_VUELO=4` baja el partido a 1767 MB, pero con 29,4 FPS y un tramo a 24,6. Se dejan 10 por defecto.
+- Ampliación forzada en los menús (`PB_POOLS_DIV=4096` + `PB_SIN_SETS_FIJOS=1`): salta en las 10 escenas, sin descartes.
+- Sin probar: el Xiaomi, otros estadios, partidas largas. Sin hacer: elegir las escenas según la memoria libre.
+
+### Ventana de partidas guardadas (0.4.0, 2026-12-31)
+
+- Aviso de jugadores: «creo un jugador en RTTS y después no me abre». Los guardados estaban bien. Con la lista abierta, tocar la ✕ de la
+  pantalla cae fuera de la ventana y Android la cancelaba sin avisar.
+- `elegirPartida` / `mostrarPartidas` / `confirmar` (`ProjectBaseballActivity.java`): los toques fuera no hacen nada, tocar una partida la
+  marca y el botón la carga o guarda. Confirmación antes de reemplazar o borrar; al borrar no sale nada marcado. Español e inglés.
+- Mando: cruceta, A acepta, B cancela. La lista toma el foco fuera del modo táctil; si no, Android se queda con la primera pulsación.
+- Al guardar, el juego enfoca siempre la primera ranura, aunque esté abierta otra partida. `lista()` (`dialogos_android.c`) marca la última
+  cargada o guardada desde la lista (`g_ultima`) y, si no hay, la primera vacía.
+- El juego guarda solo la carrera nueva al pulsar START en el cartel de bienvenida; antes de eso no hay nada guardado.
+- **Probado en el S22:** RTTS y Franquicia, cargar, guardar en ranura vacía y borrar; reemplazar en Franquicia; mando simulado por adb.
+  Sin probar: mando Bluetooth de verdad, sliders, rosters y Postseason (usan la misma ventana).
+
+### Editor de botones y menú dentro del juego (parche 63, 0.4.0, 2026-12-31)
+
+- **Editor** (`editor()` en `OpcionesActivity`, `edita()` en `MandoEnPantalla`): cada control tiene sitio y tamaño (50-200 %) en
+  `[pantalla_tactil] pos_<id>=I|D|C,x,y,%`, medido desde el borde más cercano. Vacío = de fábrica. Nada se sale de la pantalla.
+- **Menú** (`MenuJuegoActivity`, hereda de `OpcionesActivity`): actividad transparente encima del juego, abierta con el engranaje o Atrás (no el de
+  un mando). El juego pasó de `singleInstance` a `singleTask` para que vayan en la misma tarea. Tocar el icono con el juego abierto vuelve a él.
+- **Pausa:** el hilo del juego espera en `present()` y el sonido en `sceAudioOutOutput`; con cada cambio pasan 4 fotogramas para verlo.
+  En multijugador no se pausa.
+- **En caliente:** Java guarda el ini y sube `pb_opc_gen`; cada opción guardada en un `static` se relee (`PB_RELEE`). Van resolución, FPS (Swappy,
+  limitador y pantalla), panorámica, público, sombras, suavizado y avisos. Jugadores en alta no: se elige al cargar archivos.
+- **Resolución:** las superficies de la anterior se apartan (`pb_ret`) y se reutilizan; no se destruye nada. `MAX_TARGETS` 64 -> 112 (se vieron
+  59 creadas); las búsquedas de cada dibujo solo miran las usadas (`g_tgt_n`).
+- **Ventana al volver:** a veces nacía de 2241x954 con las barras de Android y la imagen quedaba deformada (fallo anterior). Se vigila ~10 s y se rehace.
+- **Probado en el S22:** todas las opciones durante un partido; dos capturas en pausa separadas 8 s, idénticas; 30,0 FPS antes y después; memoria
+  2188 -> 2286 MB tras pasar por las tres resoluciones; volver de Inicio 6 veces (3 con la medida mala, las 3 corregidas); inglés; mando simulado.
+- **Sin probar:** multijugador, mando Bluetooth real, otros teléfonos, sesiones largas. El silencio en pausa no se comprobó de oído.

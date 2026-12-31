@@ -13,6 +13,7 @@ nativo ARM64 y sus gráficos van por Vulkan en la GPU del teléfono (con el trad
 
 - Teléfono **ARM64 con Android 10 o superior** y Vulkan 1.1.
 - Unos 2 GB libres (para preparar el juego la primera vez).
+- MLB 15 The Show **PCSA00511 con la actualización 1.01** instalada. Con el eboot de otra versión no funciona.
 - En la memoria interna, una carpeta llamada `ProjectBaseball` (junto a `Download`, `DCIM`...) con:
 
 ```
@@ -30,7 +31,7 @@ guarda sus datos en `Android/data`, Android no deja leerlos a otras apps: la por
   Si está en otra carpeta, toca **«Elegir eboot.bin»** en la portada.
 - **La primera vez que tocas JUGAR, prepara el juego** («Preparando el juego»): traduce *tu* eboot a código para tu
   teléfono y lo compila con el clang/lld que lleva dentro. En un Galaxy S22 tarda unos **25 minutos**; solo se hace
-  una vez (y otra vez si cambias de eboot o de versión de la app). No salgas de la app ni bloquees la pantalla.
+  una vez (y otra vez si cambias de eboot, o si una versión nueva de la app lo necesita). No salgas de la app ni bloquees la pantalla.
 
 El resultado (`libjuego.so`) es el código del juego: se queda en tu teléfono, **no se comparte ni se sube a ningún sitio.**
 
@@ -46,9 +47,11 @@ El resultado (`libjuego.so`) es el código del juego: se queda en tu teléfono, 
 **Actualizaciones:** desde la v0.3.0 la app avisa al abrirla si hay una versión nueva y la instala si aceptas. Para eso
 consulta la lista de publicaciones de GitHub; no envía ningún dato tuyo.
 
-**Menú:** *Gráficos* (resolución interna x1, x1,5 o x2, FPS, partido en 16:9 o en pantalla panorámica, público en las gradas,
-suavizado y sombras), *Controles* (tamaño y opacidad de los botones en pantalla), *Multijugador* y *Ajustes* (idioma español / English,
-archivos del juego y valores por defecto).
+**Menú:** *Gráficos* (perfiles Ahorro / Equilibrado / Calidad, resolución interna x1, x1,5 o x2, FPS, partido en 16:9 o en pantalla panorámica, público en las gradas,
+suavizado y sombras), *Controles* (tamaño, opacidad y posición de los botones en pantalla), *Multijugador* y *Ajustes* (idioma español / English,
+archivos del juego, valores por defecto y «Enviar informe» para avisar de un fallo).
+
+**Durante el partido:** el engranaje de arriba (o Atrás) pausa el juego y abre Gráficos y Botones sin cerrarlo. En multijugador no hay pausa.
 
 **Controles:** botones en pantalla (se ocultan con «◐»), pantalla táctil de la Vita tocando fuera de los botones,
 o un mando Bluetooth. Para escribir nombres se abre el teclado del teléfono.
@@ -99,10 +102,10 @@ Proyecto de aficionados sin relación con Sony Interactive Entertainment, San Di
 ## English
 
 Native Android port of **MLB 15 The Show** (PS Vita), sibling of the PC port. **No game content is included**:
-you need your own copy (PCSA00511). Put a `ProjectBaseball` folder in internal storage with your decrypted
+you need your own copy (PCSA00511 **with the 1.01 update**; other eboot versions do not work). Put a `ProjectBaseball` folder in internal storage with your decrypted
 `PCSA00511` folder and your decrypted `eboot.bin` (Vita3K "Decrypt All SELF"), or pick it with *Choose eboot.bin*.
 If MLB 15 is installed in Vita3K, the app finds it and uses it in place. The game boots straight to the main menu
-and runs at 30 FPS by default; *Maximum (up to 60)* in the options runs hotter. Since v0.3.0 the app tells you on launch
+and runs at 30 FPS by default; the gear at the top (or Back) pauses it to change graphics and move or resize the buttons; *Maximum (up to 60)* in the options runs hotter. Since v0.3.0 the app tells you on launch
 when a new version is available and installs it if you accept. Matches can optionally fill the screen (true widescreen),
 and the phone keyboard opens to type player names.
 No PC needed: the first time you tap PLAY the app translates *your* eboot for your phone with its built-in

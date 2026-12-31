@@ -5,7 +5,6 @@ import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.app.ApplicationExitInfo;
 import android.content.Context;
-import android.content.Intent;
 import android.content.SharedPreferences;
 import android.os.Build;
 
@@ -26,9 +25,23 @@ import java.util.Locale;
  *  - los fallos nativos, cuelgues (ANR) y cierres por falta de memoria se leen de Android
  *    (getHistoricalProcessExitReasons, Android 11+);
  *  - al abrir otra vez, la pantalla de opciones lo enseña con el teléfono, Android, chip y lo último de
- *    datos/arranque.txt, y un botón «Enviar» para mandarlo. */
+ *    datos/arranque.txt, y un botón «Enviar» para mandarlo (Informe.java). */
 final class Fallos {
     private static final String ARCHIVO = "ultimo_error.txt", PREFS = "fallos", VISTO = "visto";
+    static final String ULTIMO = "ultimo", PREPARAR = "preparar";   /* textos guardados para «Enviar informe» */
+
+    static void guardar(Context c, String clave, String s) {
+        SharedPreferences.Editor e = c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit();
+        if (s == null) e.remove(clave); else e.putString(clave, s.length() > 2500 ? s.substring(0, 2500) + "\n(...)" : s);
+        e.apply();
+    }
+    static String guardado(Context c, String clave) { return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getString(clave, ""); }
+    static String finalDe(File f, int lineas) {
+        String[] ls = leer(f, 64 * 1024).split("\n");
+        StringBuilder sb = new StringBuilder();
+        for (int i = Math.max(0, ls.length - lineas); i < ls.length; i++) if (!ls[i].isEmpty()) sb.append(ls[i]).append("\n");
+        return sb.toString();
+    }
 
     static void instalar(Context c) {
         final Context app = c.getApplicationContext();
@@ -55,7 +68,7 @@ final class Fallos {
             return n > 0 ? new String(b, 0, n, StandardCharsets.UTF_8) : "";
         } catch (Exception e) { return ""; }
     }
-    private static String fecha(long ms) { return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(ms)); }
+    static String fecha(long ms) { return new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date(ms)); }
 
     static String equipo() {
         String soc = Build.VERSION.SDK_INT >= 31 ? " | chip " + Build.SOC_MANUFACTURER + " " + Build.SOC_MODEL : " | placa " + Build.HARDWARE;
@@ -102,6 +115,7 @@ final class Fallos {
             } catch (Throwable ig) { }
         }
         if (sb.length() == 0) return null;
+        guardar(c, ULTIMO, sb.toString());
         File fa = new File(Ini.CARPETA + "/datos/arranque.txt");
         /* solo si es de esa sesión (escrito en los 15 min antes del cierre): si no, confunde */
         String arr = cuando > 0 && fa.lastModified() <= cuando + 60000 && cuando - fa.lastModified() < 15 * 60000 ? leer(fa, 64 * 1024) : "";
@@ -122,13 +136,7 @@ final class Fallos {
         new AlertDialog.Builder(a)
             .setTitle(en ? "Project Baseball closed unexpectedly last time" : "Project Baseball se cerró la última vez")
             .setMessage(texto)
-            .setPositiveButton(en ? "Send" : "Enviar", (d, w) -> {
-                Intent i = new Intent(Intent.ACTION_SEND);
-                i.setType("text/plain");
-                i.putExtra(Intent.EXTRA_SUBJECT, "Project Baseball: informe de cierre");
-                i.putExtra(Intent.EXTRA_TEXT, texto);
-                try { a.startActivity(Intent.createChooser(i, en ? "Send report" : "Enviar informe")); } catch (Exception ig) { }
-            })
+            .setPositiveButton(en ? "Send" : "Enviar", (d, w) -> Informe.ensenar(a, en, null))
             .setNegativeButton(en ? "Close" : "Cerrar", null)
             .show();
     }

@@ -2,7 +2,6 @@ package org.libsdl.app;
 
 import android.app.Activity;
 import android.content.Intent;
-import android.content.pm.PackageInfo;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Bundle;
@@ -34,6 +33,9 @@ import java.util.zip.CRC32;
  * la APK: libjuego.so se queda en la carpeta ProjectBaseball de cada uno. */
 public class PreparacionActivity extends Activity {
     static final String HUELLA = "libjuego.txt";
+    /* Subirlo SOLO si cambia lo que se genera (armrecomp, partir, clang, cabeceras, juego_base_android.c) o lo que libjuego.so
+     * usa de libmain.so: obliga a todos a preparar otra vez (~25 min). Hasta la 0.3.0 era el versionCode (3). */
+    private static final int GENERADOR = 3;
     private static final int FONDO = Color.rgb(18, 20, 26), TEXTO = Color.rgb(235, 236, 240), GRIS = Color.rgb(150, 155, 170),
                              ACENTO = Color.rgb(58, 130, 246), MAL = Color.rgb(230, 90, 90);
     private TextView paso, detalle;
@@ -90,16 +92,14 @@ public class PreparacionActivity extends Activity {
 
     /* ---------------------------------------------------------------------------------------------- */
 
-    /* Huella: tamaño + CRC del eboot y versión de la app. Si cambia cualquiera, hay que preparar otra vez. */
+    /* Huella: tamaño + CRC del eboot y número del generador. Si cambia cualquiera, hay que preparar otra vez. */
     static String huella(android.content.Context c, File elf) {
-        long ver = 0;
-        try { PackageInfo pi = c.getPackageManager().getPackageInfo(c.getPackageName(), 0); ver = pi.getLongVersionCode(); } catch (Exception e) { }
         CRC32 crc = new CRC32();
         try (InputStream in = new FileInputStream(elf)) {
             byte[] b = new byte[1 << 16]; int n;
             while ((n = in.read(b)) > 0) crc.update(b, 0, n);
         } catch (Exception e) { return ""; }
-        return "eboot " + elf.length() + " " + Long.toHexString(crc.getValue()) + " | app " + ver;
+        return "eboot " + elf.length() + " " + Long.toHexString(crc.getValue()) + " | app " + GENERADOR;
     }
     /* ¿Hace falta preparar? No hay libjuego.so, o la preparó la app y su huella ya no coincide (otro eboot u otra
      * versión de la app). Una libjuego.so puesta a mano sin huella (generada en el PC) se respeta. */
@@ -239,6 +239,7 @@ public class PreparacionActivity extends Activity {
             copiarArchivo(so, salida);
             try (OutputStream o = new FileOutputStream(new File(Ini.CARPETA + "/" + HUELLA))) { o.write((huella(this, elf) + "\n").getBytes("UTF-8")); }
             borrar(gen);
+            Fallos.guardar(this, Fallos.PREPARAR, null);
             long s = (System.currentTimeMillis() - t0) / 1000;
             estado(t("Listo", "Done"), String.format(t("Preparado en %d min %d s", "Prepared in %d min %d s"), s / 60, s % 60), 1000);
             runOnUiThread(() -> {
@@ -249,11 +250,17 @@ public class PreparacionActivity extends Activity {
             if (cancelar) return;
             final String m = e.getMessage() != null ? e.getMessage() : e.toString();
             android.util.Log.e("ProjectBaseball", "preparar: " + m);
+            Fallos.guardar(this, Fallos.PREPARAR, m + " — " + Fallos.fecha(System.currentTimeMillis()));
             runOnUiThread(() -> {
                 paso.setText(t("No se pudo preparar el juego", "Could not prepare the game")); paso.setTextColor(MAL);
                 detalle.setText(m);
                 boton.setText(t("Volver", "Back"));
                 boton.setOnClickListener(x -> { startActivity(new Intent(this, OpcionesActivity.class)); finish(); });
+                Button inf = new Button(this); inf.setText(t("Enviar informe", "Send report")); inf.setAllCaps(false);
+                inf.setOnClickListener(x -> Informe.ensenar(this, en, null));
+                LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                l.topMargin = dp(8); l.gravity = Gravity.CENTER_HORIZONTAL;
+                ((LinearLayout) boton.getParent()).addView(inf, l);
             });
         }
     }

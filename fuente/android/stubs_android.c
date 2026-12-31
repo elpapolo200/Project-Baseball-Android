@@ -107,3 +107,23 @@ JNIEXPORT void JNICALL Java_org_libsdl_app_MandoEnPantalla_nativoStick(JNIEnv *e
     pb_tactil_eje[b] = vx < 0 ? 0 : vx > 255 ? 255 : vx;
     pb_tactil_eje[b + 1] = vy < 0 ? 0 : vy > 255 ? 255 : vy;
 }
+
+/* p63: menú dentro del juego (MenuJuegoActivity.java). Con él abierto el juego espera en su presentación y el sonido calla;
+ * al cambiar una opción se dejan pasar unos fotogramas para que se vea el efecto detrás del menú. */
+volatile unsigned pb_opc_gen;                    /* sube cada vez que se guardan opciones con el juego abierto */
+static volatile int pb_pausa, pb_pausa_pasos;
+void pb_pausa_juego(void) {
+    if (!pb_pausa) return;
+    while (pb_pausa && pb_pausa_pasos <= 0) usleep(8000);
+    if (pb_pausa_pasos > 0) pb_pausa_pasos--;
+}
+void pb_pausa_audio(void) { while (pb_pausa) usleep(8000); }
+JNIEXPORT void JNICALL Java_org_libsdl_app_ProjectBaseballActivity_nativoPausa(JNIEnv *env, jclass cls, jboolean si) {
+    (void)env; (void)cls;
+    if (!pb_pausa != !si) printf("[menu] juego %s\n", si ? "en pausa" : "sigue");
+    pb_pausa_pasos = 0; pb_pausa = si ? 1 : 0;
+}
+JNIEXPORT void JNICALL Java_org_libsdl_app_ProjectBaseballActivity_nativoOpciones(JNIEnv *env, jclass cls) {
+    (void)env; (void)cls;
+    pb_opc_gen++; pb_pausa_pasos = 4;
+}

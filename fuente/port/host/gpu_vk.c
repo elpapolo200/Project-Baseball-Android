@@ -161,7 +161,7 @@ VK_DEVICE(DECL)
 #else
 #define IB_SIZE   (8u << 20)
 #endif
-#define MAX_TARGETS  64
+#define MAX_TARGETS  112   /* ANDROID p63: 64 + las apartadas de otras dos resoluciones (~10 cada una; se vieron 59 usadas) */
 #define MAX_TEXTURES 4096
 #define MAX_PIPES    8192   /* con los shaders traducidos hay cientos de programas por estado */
 #define PIPE_HASH    16384
@@ -199,6 +199,7 @@ typedef struct {
     uint32_t gstride;                                         /* stride guest de su última escena */
     uint8_t pb_gpu, pb_cpu, pb_res, pb_ds_uso, pb_ds_ok, pb_res2;                                   /* ANDROID: usada como textura desde la GPU / leída de memoria */
 #ifdef __ANDROID__
+    uint8_t pb_ret;                                           /* ANDROID p63: apartada (es de otra resolución) */
     uint32_t pb_ufr; uint16_t pb_nfr;                         /* ANDROID p36: último fotograma dibujado / fotogramas seguidos */
 #endif
 } Target;
@@ -238,6 +239,8 @@ typedef struct {
     VkCommandBuffer cmd; VkFence fence;
     Buffer vb, ib, mb;
     VkDescriptorPool dp2, dp3;
+    VkDescriptorPool mas[2];   /* ANDROID p62: pool grande, solo si una escena llena el pequeño */
+    uint8_t mas_usado[2];
     int busy;
     Target *tgt;
     VkCommandBuffer ucmd; Buffer up; uint32_t up_off; int u_open;   /* subidas de texturas de la escena */
@@ -357,10 +360,17 @@ static VkRenderPass g_passf[NTFMT], g_passf_load[NTFMT];
 static VkRenderPass g_pass_raw, g_pass_raw_load;
 /* p33: dónde queda la imagen del juego dentro de la ventana (x, y, ancho, alto; puede salirse si hay zoom) */
 static volatile int32_t g_pres_rect[4];
+#ifdef __ANDROID__   /* ANDROID p63: si se guardaron opciones con el juego abierto, v = -1 (se vuelve a leer) */
+extern volatile unsigned pb_opc_gen;
+#define PB_RELEE(v) do { static unsigned g_; unsigned n_ = pb_opc_gen; if (g_ != n_) { g_ = n_; (v) = -1; } } while (0)
+#else
+#define PB_RELEE(v) do { } while (0)
+#endif
 /* ANDROID p59: proporción de la ventana si el panorámico está puesto y la ventana es más ancha que 16:9; 0 = apagado */
 static VkExtent2D g_swap_ext;
 float pb_pano_proporcion(void) {
     static int on = -1;
+    PB_RELEE(on);
     if (on < 0) { extern int launcher_ini_int(const char *, const char *, int); const char *e = getenv("PB_PANO"); on = e ? atoi(e) : launcher_ini_int("video", "panoramico", 0); }
     if (on <= 0 || !g_swap_ext.width || !g_swap_ext.height) return 0.0f;
     float a = (float)g_swap_ext.width / (float)g_swap_ext.height;
@@ -405,6 +415,7 @@ static VkDescriptorPool g_dpool2;          /* conjuntos por draw: se vacía en c
 static VkDescriptorSetLayout g_dsl_v3k, g_dsl_empty, g_dsl_tex_all;
 static VkPipelineLayout g_layout3;
 static VkDescriptorPool g_dpool3, g_dpool3_fijo, g_dpool_dyn;
+static VkResult ds_pide(VkDescriptorSetAllocateInfo *ai, int cual, VkDescriptorSet *s);   /* p62 */
 /* Fase 4b del plan de rendimiento: el conjunto 0 de los shaders v3k (vinfo, finfo, datos de vértice y
  * de fragmento) usa buffers DINÁMICOS. Cada contexto de escena tiene UN conjunto fijo que apunta a su
  * búfer de uniformes y cada dibujo solo pasa los offsets (antes se pedía y escribía un conjunto nuevo
@@ -433,6 +444,7 @@ static void ctx_complete_all(void);
 static void pend_overlap(uint32_t a, uint32_t n);
 void gpu_sync_all_m(int motivo);
 static Target g_targets[MAX_TARGETS];
+static int g_tgt_n;   /* p63: hasta dónde hay superficies usadas (las búsquedas de cada dibujo no miran más allá) */
 static Texture g_tex[MAX_TEXTURES];
 static uint32_t g_ntex;
 static Pipe g_pipes[MAX_PIPES];
@@ -1029,10 +1041,11 @@ static int init_vulkan(void) {
         VkPipelineLayoutCreateInfo l2 = pli;
         l2.setLayoutCount = 2; l2.pSetLayouts = two;
         CHECK(vkCreatePipelineLayout(g_dev, &l2, NULL, &g_layout2));
-        VkDescriptorPoolSize ps2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 },
-                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 } };
+        const char *pd = getenv("PB_POOLS_DIV"); const uint32_t peq = pd && atoi(pd) > 0 && atoi(pd) <= 4096 ? (uint32_t)atoi(pd) : 32u;   /* p62 */
+        VkDescriptorPoolSize ps2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 / peq },
+                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 / peq } };
         VkDescriptorPoolCreateInfo dp2 = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dp2.maxSets = 16384; dp2.poolSizeCount = 2; dp2.pPoolSizes = ps2;
+        dp2.maxSets = 16384 / peq; dp2.poolSizeCount = 2; dp2.pPoolSizes = ps2;
         CHECK(vkCreateDescriptorPool(g_dev, &dp2, NULL, &g_dpool2));
         {
             const char *e = env_cached("MLB15_ESCENAS_VUELO");
@@ -1066,10 +1079,10 @@ static int init_vulkan(void) {
         VkPipelineLayoutCreateInfo l3 = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         l3.setLayoutCount = 4; l3.pSetLayouts = four;
         CHECK(vkCreatePipelineLayout(g_dev, &l3, NULL, &g_layout3));
-        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { PB_SB_DYN, 32768 },
-                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 } };
+        VkDescriptorPoolSize ps3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 / peq }, { PB_SB_DYN, 32768 / peq },
+                                        { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 / peq } };
         VkDescriptorPoolCreateInfo dp3 = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        dp3.maxSets = 32768; dp3.poolSizeCount = 3; dp3.pPoolSizes = ps3;
+        dp3.maxSets = 32768 / peq; dp3.poolSizeCount = 3; dp3.pPoolSizes = ps3;
         CHECK(vkCreateDescriptorPool(g_dev, &dp3, NULL, &g_dpool3));
         g_ctx[0].dp3 = g_dpool3;
         for (int k = 1; k < g_nctx; k++) CHECK(vkCreateDescriptorPool(g_dev, &dp3, NULL, &g_ctx[k].dp3));
@@ -1163,10 +1176,14 @@ static uint32_t guest_hash(uint32_t addr, uint32_t bytes) {
 
 static Target *target_for(uint32_t addr, uint32_t w, uint32_t h, int tf) {
     for (int i = 0; i < MAX_TARGETS; i++)
+#ifdef __ANDROID__
+        if (!g_targets[i].pb_ret)   /* p63 */
+#endif
         if (g_targets[i].img && g_targets[i].addr == addr && g_targets[i].w == w && g_targets[i].h == h && g_targets[i].tf == tf)
             return &g_targets[i];
     for (int i = 0; i < MAX_TARGETS; i++) if (!g_targets[i].img) {
         Target *t = &g_targets[i];
+        if (i >= g_tgt_n) g_tgt_n = i + 1;   /* p63 */
         t->addr = addr; t->w = w; t->h = h; t->tf = (uint8_t)tf;
         g_tgt_filtro[(addr >> 4) & 4095] = 1;
         { uint32_t rf = pb_res_tamano(w, h) ? g_res : pb_res_para(addr); if (getenv("PB_TRAZA_SUP")) { printf("[sup] 0x%08X %ux%u tf %d res %u\n", addr, w, h, tf, rf); fflush(stdout); } { uint32_t r2 = rf > 1 ? g_res2 : 2u; t->pb_res2 = (uint8_t)r2; t->pb_res = (uint8_t)((r2 + 1) / 2); t->sw = (w * r2 + 1) / 2; t->sh = (h * r2 + 1) / 2; } }   /* ANDROID: parches/aplicar.py */
@@ -1566,6 +1583,7 @@ static int base_is_u8x4(uint32_t fmt) { return (fmt >> 24) == 0x0C; }
  * real (55 % de zonas en sombra en la Vita, 52 % con ella, 48 % sin ella). */
 static int sombra_jugadores_on(void) {
     static int on = -1;
+    PB_RELEE(on);
     if (on < 0) {
         const char *e = env_cached("MLB15_SOMBRA_JUGADORES");
         on = e ? atoi(e) != 0 : launcher_ini_int("video", "sombra_jugadores", 1) != 0;
@@ -1578,7 +1596,7 @@ static Texture *depth_texture(const GpuTexture *t) {
     if ((t->format >> 24) != 0x13 || !t->data) return NULL;
     if (!on) return g_white;
     Target *g = NULL;
-    for (int i = 0; i < MAX_TARGETS; i++)
+    for (int i = 0; i < g_tgt_n; i++)   /* p63 */
         if (g_targets[i].img && g_targets[i].dsaddr == t->data && (!g || g_targets[i].stamp > g->stamp)) g = &g_targets[i];
     if (!g || !g->dimg || g == g_cur) return NULL;
     if (!g->dtx) {
@@ -1621,7 +1639,7 @@ static Texture *target_texture(const GpuTexture *t) {
     if (!g_tgt_filtro[(t->data >> 4) & 4095]) return NULL;
     static int traza = -1;
     if (traza < 0) traza = env_cached("MLB15_RT_TRAZA") ? 1 : 0;
-    for (int i = 0; i < MAX_TARGETS; i++) {
+    for (int i = 0; i < g_tgt_n; i++) {   /* p63 */
         Target *g = &g_targets[i];
         if (traza && g->img && g->addr == t->data) {
             static int n;
@@ -1990,6 +2008,26 @@ static VkBlendOp blend_op(uint8_t f) {
     }
 }
 
+/* p62: conjunto de descriptores de la escena; si el pool pequeño se llena, uno grande para esa escena (cual: 0 = dp2, 1 = dp3). */
+static VkResult ds_pide(VkDescriptorSetAllocateInfo *ai, int cual, VkDescriptorSet *s) {
+    VkResult r = vkAllocateDescriptorSets(g_dev, ai, s);
+    GCtx *c = &g_ctx[g_ctx_i];
+    if (r == VK_SUCCESS || c->mas_usado[cual]) return r;
+    if (!c->mas[cual]) {
+        VkDescriptorPoolSize p2[2] = { { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 8192 }, { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 8192 * 16 } };
+        VkDescriptorPoolSize p3[3] = { { VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, 32768 }, { PB_SB_DYN, 32768 },
+                                       { VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 16384 * 16 } };
+        VkDescriptorPoolCreateInfo d = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+        d.maxSets = cual ? 32768 : 16384; d.poolSizeCount = cual ? 3 : 2; d.pPoolSizes = cual ? p3 : p2;
+        VkResult q = vkCreateDescriptorPool(g_dev, &d, NULL, &c->mas[cual]);
+        printf("[gpu] pool de descriptores %d ampliado en la escena %d: %d\n", cual, g_ctx_i, (int)q); fflush(stdout);
+        if (q != VK_SUCCESS) { c->mas[cual] = VK_NULL_HANDLE; return r; }
+    }
+    c->mas_usado[cual] = 1;
+    if (cual) g_dpool3 = c->mas[1]; else g_dpool2 = c->mas[0];   /* el resto de la escena; la siguiente vuelve al pequeño */
+    ai->descriptorPool = c->mas[cual];
+    return vkAllocateDescriptorSets(g_dev, ai, s);
+}
 static VkPipeline pipeline_for_l(const GpuDraw *d, uint16_t vsm, uint16_t fsm, uint8_t nattr, uint8_t v3k, uint16_t uint_mask, uint16_t vlay);
 static VkPipeline pipeline_for(const GpuDraw *d, uint16_t vsm, uint16_t fsm, uint8_t nattr, uint8_t v3k, uint16_t uint_mask) {
     return pipeline_for_l(d, vsm, fsm, nattr, v3k, uint_mask, 0);
@@ -2319,6 +2357,9 @@ void gpu_scene_begin(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride, int
     g_nubt = 0;
     vkResetDescriptorPool(g_dev, g_dpool2, 0);
     vkResetDescriptorPool(g_dev, g_dpool3, 0);
+    for (int i = 0; i < 2; i++) if (g_ctx[g_ctx_i].mas_usado[i]) {   /* p62 */
+        vkResetDescriptorPool(g_dev, g_ctx[g_ctx_i].mas[i], 0); g_ctx[g_ctx_i].mas_usado[i] = 0;
+    }
     g_texset_esc++;
     g_stat_scenes++;
     {   /* MLB15_ESCENA_TAM=512x256: cada escena sobre superficies de ese tamaño */
@@ -2537,7 +2578,7 @@ void gpu_draw_prog(const GpuDraw *d, int vsm, int fsm, uint32_t nattr, const flo
     VkDescriptorSetLayout lays[2] = { g_dsl_mem, g_dsl_tex };
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = g_dpool2; ai.descriptorSetCount = 2; ai.pSetLayouts = lays;
-    if (vkAllocateDescriptorSets(g_dev, &ai, sets) != VK_SUCCESS) return;
+    if (ds_pide(&ai, 0, sets) != VK_SUCCESS) return;
     VkDescriptorBufferInfo bi = { g_mb.buf, g_mb_off, mbytes };
     VkDescriptorImageInfo ii[16];
     for (int u = 0; u < 16; u++) {
@@ -3006,11 +3047,11 @@ static void draw_v3k_x(const GpuDraw *d, int vsm, int fsm, uint32_t nloc, uint32
         sets[0] = g_dset0;
         if (tex_nuevo) {
             ai.descriptorSetCount = 1; ai.pSetLayouts = &lays[1];
-            if (vkAllocateDescriptorSets(g_dev, &ai, &sets[1]) != VK_SUCCESS) { g_drop_ds++; return; }
+            if (ds_pide(&ai, 1, &sets[1]) != VK_SUCCESS) { g_drop_ds++; return; }
         }
     } else {
         ai.descriptorSetCount = sets[1] ? 1 : 2; ai.pSetLayouts = lays;
-        if (vkAllocateDescriptorSets(g_dev, &ai, sets) != VK_SUCCESS) { g_drop_ds++; return; }
+        if (ds_pide(&ai, 1, sets) != VK_SUCCESS) { g_drop_ds++; return; }
     }
     if (!sin_prev) {
         for (int u = 0; u < 16; u++) {
@@ -3266,6 +3307,7 @@ static int pp_img(PpImg *p, uint32_t w, uint32_t h) {
     if (p->img && p->w == w && p->h == h) return 1;
     if (p->img) {
         vkDeviceWaitIdle(g_dev);
+        if (p == &g_pp_mid) g_pp_mid_bound = VK_NULL_HANDLE;   /* p63: la vista nueva puede salir con el mismo número */
         vkDestroyFramebuffer(g_dev, p->fb, NULL);
         vkDestroyImageView(g_dev, p->view, NULL);
         vkDestroyImage(g_dev, p->img, NULL);
@@ -3929,8 +3971,34 @@ static void osd_pintar(const char *l1, const char *l2, uint32_t *ow, uint32_t *o
     *ow = w; *oh = h;
 }
 
+#ifdef __ANDROID__   /* p63: opciones del pase final y resolución interna con el juego abierto (hilo GPU, entre fotogramas) */
+static void pb_opciones_gpu(void) {
+    if (g_pp_ok >= 0) g_pp_fxaa = pp_opt("MLB15_SUAVIZADO", "suavizado", 1) ? 1.0f : 0.0f;
+    if (env_cached("MLB15_RESOLUCION") || getenv("PB_RES15")) return;   /* pruebas: manda la variable */
+    int r = launcher_ini_int("video", "resolucion", 1), media = launcher_ini_int("video", "media", 0);
+    uint32_t n = r < 1 ? 1u : r > 4 ? 4u : (uint32_t)r, n2 = n * 2u;
+    if (media && n <= 2) { n = 2u; n2 = 3u; }
+    if (n2 == g_res2) return;
+    ctx_complete_all();
+    vkDeviceWaitIdle(g_dev);
+    int apartadas = 0, vueltas = 0;
+    extern int port_display_is_framebuf(uint32_t addr);
+    for (int i = 0; i < MAX_TARGETS; i++) {
+        Target *t = &g_targets[i];
+        if (!t->img || !(t->pb_res2 > 2 || pb_res_tamano(t->w, t->h) || port_display_is_framebuf(t->addr))) continue;
+        int fuera = t->pb_res2 != n2;
+        if (fuera == t->pb_ret) continue;
+        t->pb_ret = (uint8_t)fuera; t->drawn = 0; t->stamp = 0; t->dsaddr = 0;   /* al volver a usarse empieza de cero */
+        if (fuera) apartadas++; else vueltas++;
+    }
+    g_res = n; g_res2 = n2;
+    printf("[gpu] p63: resolución interna x%s sin cerrar el juego (%d superficies apartadas, %d reutilizadas)\n",
+           n2 == 3u ? "1,5" : n == 1 ? "1" : "2", apartadas, vueltas); fflush(stdout);
+}
+#endif
 /* Graba la copia del rótulo a la imagen de la ventana (ya en TRANSFER_DST). */
 static void osd_record(VkCommandBuffer cb, VkImage dst) {
+    PB_RELEE(g_osd_fps);
     static ULONGLONG t0;
     static unsigned n, fps;
     ULONGLONG now = GetTickCount64();
@@ -4016,6 +4084,20 @@ void gpu_present(uint32_t addr, uint32_t w, uint32_t h, uint32_t stride) {
     EnterCriticalSection(&g_cs);
     pump_events();
 #ifdef __ANDROID__   /* ANDROID p37: en segundo plano no se presenta; al volver, superficie nueva */
+    { static unsigned gen; if (gen != pb_opc_gen) { gen = pb_opc_gen; pb_opciones_gpu(); } }   /* p63 */
+    /* p63: al volver a la app la ventana puede nacer con las barras de Android aún puestas (2241x954 en vez de 2316x1080) y
+     * la imagen se quedaba deformada: durante ~10 s se mira si ya mide otra cosa y se rehace. */
+    static int mira;
+    if (g_pb_fondo == 2) mira = 300;
+    else if (g_pb_fondo == 0 && mira > 0 && --mira % 15 == 0 && g_surface && g_swap) {
+        VkSurfaceCapabilitiesKHR sc;
+        if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(g_phys, g_surface, &sc) == VK_SUCCESS && sc.currentExtent.width != UINT32_MAX &&
+            sc.currentExtent.width && sc.currentExtent.height &&
+            (sc.currentExtent.width != g_swap_ext.width || sc.currentExtent.height != g_swap_ext.height)) {
+            printf("[gpu] p63: la ventana ahora mide %ux%u, se rehace\n", sc.currentExtent.width, sc.currentExtent.height); fflush(stdout);
+            g_pb_fondo_t = SDL_GetTicks() - 1000u; g_pb_fondo = 2;
+        }
+    }
     if (g_pb_fondo == 1) { LeaveCriticalSection(&g_cs); return; }
     if (g_pb_fondo == 2 && !pb_superficie_nueva()) { LeaveCriticalSection(&g_cs); return; }
     if (!g_surface) { LeaveCriticalSection(&g_cs); return; }

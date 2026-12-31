@@ -7,6 +7,8 @@ Código: `app/app/src/main/java/org/libsdl/app/Actualizacion.java`.
 ## Pasos
 
 1. En `app/app/build.gradle` subir **los dos** números: `versionCode` (3, 4, 5...) y `versionName` ("0.3.0", "0.4.0"...).
+   Si cambia el generador o lo que `libjuego.so` usa de `libmain.so`, subir también `GENERADOR` en `PreparacionActivity.java`
+   (obliga a todos a preparar otra vez el juego, ~25 min). Si no cambia, no tocarlo.
 2. Compilar **con la misma clave de firma** de siempre. Con otra, Android rechaza la actualización.
 3. Crear la publicación en GitHub con la etiqueta `v` + versionName exacto (`v0.4.0`) y adjuntar **un** archivo `.apk`.
 4. El **primer párrafo** de las notas es lo que ve el jugador en el aviso (hasta 400 letras; se saltan títulos, tablas e imágenes).

@@ -6,6 +6,10 @@ import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.RandomAccessFile;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.zip.CRC32;
 import java.util.zip.Inflater;
 
 /* eboot.bin DESCIFRADO (SELF en claro: Vita3K «Decrypt All SELF» / decrypted_selfs, NoNpDrm descifrado...) ->
@@ -46,6 +50,36 @@ final class Eboot {
         } catch (Exception e) { return NO_ES; }
     }
 
+    /* El port está hecho para UN ejecutable: MLB 15 PCSA00511 con la actualización 1.01 (usa direcciones fijas de su
+     * código). Con otro (el 1.00 sin actualizar, otra región...) la preparación tardaba ~25 min y fallaba al enlazar:
+     * «vita_func_81B078C8 failed: symbol not defined» (issue 1 de GitHub). Se compara la forma de los dos segmentos y la
+     * huella de dos funciones, no el archivo entero: los descifradores dejan distinta la cabecera. */
+    private static final int[][] SEG = { { 0x81000000, 0xE4E790, 0xE4ED9C }, { 0x81E4F000, 0x4D350, 0x225554 } };   /* vaddr, filesz, memsz */
+    private static final long[][] FUN = { { 0x810056D4L, 64, 0x9C2F518DL }, { 0x81B078C8L, 160, 0x7202B053L } };      /* dirección, bytes, CRC */
+
+    static boolean compatible(File elf) {
+        try (RandomAccessFile f = new RandomAccessFile(elf, "r")) {
+            byte[] h = new byte[52]; f.readFully(h);
+            if (h[0] != 0x7F || h[1] != 'E' || h[2] != 'L' || h[3] != 'F' || u16(h, 0x2C) < SEG.length) return false;
+            byte[] p = new byte[32 * SEG.length];
+            f.seek(u32(h, 0x1C) & 0xFFFFFFFFL); f.readFully(p);
+            for (int i = 0; i < SEG.length; i++)
+                if (u32(p, 32 * i + 8) != SEG[i][0] || u32(p, 32 * i + 16) != SEG[i][1] || u32(p, 32 * i + 20) != SEG[i][2]) return false;
+            long texto = u32(p, 4) & 0xFFFFFFFFL;
+            for (long[] x : FUN) {
+                byte[] b = new byte[(int) x[1]];
+                f.seek(texto + x[0] - (SEG[0][0] & 0xFFFFFFFFL)); f.readFully(b);
+                CRC32 c = new CRC32(); c.update(b, 0, b.length);
+                if (c.getValue() != x[2]) return false;
+            }
+            return true;
+        } catch (Exception e) { return false; }
+    }
+    static String noCompatible(boolean en) {
+        return en ? "This eboot is not from MLB 15 (PCSA00511) version 1.01. Install the game's 1.01 update in Vita3K, run \"Decrypt All SELF\" again and choose that eboot.bin."
+                  : "Este eboot no es de MLB 15 (PCSA00511) versión 1.01. Instala la actualización 1.01 del juego en Vita3K, repite «Decrypt All SELF» y elige ese eboot.bin.";
+    }
+
     /* Convierte (o copia, si ya es ELF) a `salida`. Devuelve null si va bien, o el motivo del fallo. */
     static String aElf(byte[] d, File salida, boolean en) {
         try {
@@ -84,17 +118,19 @@ final class Eboot {
             }
             File tmp = new File(salida.getPath() + ".tmp");
             try (OutputStream o = new FileOutputStream(tmp)) { o.write(e); }
+            if (!compatible(tmp)) { tmp.delete(); return noCompatible(en); }   /* sin pisar el que hubiera */
             salida.delete();
             if (!tmp.renameTo(salida)) return (en ? "Could not write " : "No pude escribir ") + salida;
             return null;
         } catch (Exception ex) { return ex.toString(); }
     }
 
-    /* eboot.bin en claro en las carpetas de siempre (ProjectBaseball/ o PCSA00511/): el primero utilizable. */
-    static File buscar() {
+    /* eboot.bin en claro en las carpetas de siempre (ProjectBaseball/ o PCSA00511/): los utilizables. */
+    static List<File> buscar() {
         File[] c = { new File(Ini.CARPETA + "/eboot.bin"), new File(Ini.CARPETA + "/PCSA00511/eboot.bin") };
-        for (File f : c) if (estado(f) == SI) return f;
-        return null;
+        List<File> l = new ArrayList<>();
+        for (File f : c) if (estado(f) == SI) l.add(f);
+        return l;
     }
     static File cifrado() {
         File[] c = { new File(Ini.CARPETA + "/eboot.bin"), new File(Ini.CARPETA + "/PCSA00511/eboot.bin") };

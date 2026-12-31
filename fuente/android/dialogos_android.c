@@ -4,8 +4,8 @@
  * Misma lógica que en PC con su modo «sin ventana»:
  *   - Mensajes y guardado contestan «Sí/OK»; red/PSN «cancelado» (sin conexión).
  *   - Teclado (ImeDialog): cuadro con el teclado de Android (ProjectBaseballActivity.abrirTeclado).
- *   - Lista de partidas (SaveDataDialog modo 2): cargar = la partida más reciente; guardar = la ranura
- *     que el juego tiene enfocada (más adelante: lista táctil propia).
+ *   - Lista de partidas (SaveDataDialog modo 2): ventana de Android (elegirPartida) con la más reciente
+ *     marcada al cargar, o la abierta (si no, una vacía) al guardar. Con guion de pruebas elige esa sin preguntar.
  * Estructuras: ver los comentarios de hle_savedialog.c / hle_dialog.c (fuente\port\host). */
 #include <stdint.h>
 #include <stdio.h>
@@ -141,6 +141,7 @@ static void dlg_result(int d, uint32_t res) {
 static volatile int g_estado;
 static uint32_t g_modo, g_tipo, g_slot, g_resultado, g_boton;
 static int g_n, g_sel;
+static uint32_t g_ultima = ~0u;   /* última ranura cargada o guardada desde la lista */
 static struct { uint32_t id; int hay; int64_t t; } g_e[MAXS];
 
 static int slot_lee(uint32_t id, uint8_t *p, int64_t *t) {
@@ -172,6 +173,12 @@ static void lista(uint32_t lp) {
         int best = -1;
         for (int i = 0; i < g_n; i++) if (g_e[i].hay && (best < 0 || g_e[i].t > g_e[best].t)) best = i;
         if (best >= 0) g_sel = best;
+    }
+    if (g_tipo == 1) {   /* guardar: la partida abierta; si no, la primera vacía (el juego enfoca siempre la primera, que puede ser otra) */
+        int k = -1;
+        for (int i = 0; i < g_n; i++) if (g_e[i].id == g_ultima) { k = i; break; }
+        for (int i = 0; k < 0 && i < g_n; i++) if (!g_e[i].hay) k = i;
+        if (k >= 0) g_sel = k;
     }
     printf("[partidas] lista (%s): %d de %u ranuras\n", g_tipo == 1 ? "guardar" : g_tipo == 2 ? "cargar" : "borrar", g_n, n);
 }
@@ -229,6 +236,7 @@ void savedialog_init(uint32_t param) {
             g_sel = k;
         }
         g_slot = g_e[g_sel].id;
+        if (g_tipo != 3) g_ultima = g_slot;
         printf("[partidas] Android: ranura %u\n", g_slot);
     }
     g_estado = 2;

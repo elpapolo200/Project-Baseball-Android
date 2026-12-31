@@ -317,10 +317,13 @@ static int opcion_android_caps(void) { return opcion_android("salida_alto", "PB_
 /* FPS objetivo en Android: 30 (lo de la Vita), 40 (pantalla a 120 Hz: 3 refrescos por fotograma) o 60
  * (experimental). [android] fps o PB_FPS.
  * Lo usan Swappy (intervalo), el limitador (launcher_android.c) y la medida [pantalla]. */
+extern volatile unsigned pb_opc_gen;   /* p63: opciones cambiadas con el juego abierto (stubs_android.c) */
 int pb_fps_objetivo(void) {
-    static int f = 0;
-    if (!f) { int v = opcion_android("fps", "PB_FPS", 30); f = v >= 50 ? 60 : v >= 35 ? 40 : 30; }
-    return f;
+    static volatile int f = 0; static volatile unsigned gen;
+    if (gen != pb_opc_gen) { gen = pb_opc_gen; f = 0; }
+    int r = f;
+    if (!r) { int v = opcion_android("fps", "PB_FPS", 30); f = r = v >= 50 ? 60 : v >= 35 ? 40 : 30; }
+    return r;
 }
 static PFN_vkGetDeviceProcAddr g_vk_gdpa;
 static PFN_vkAcquireNextImageKHR g_vk_acq;
@@ -334,7 +337,14 @@ static VkResult VKAPI_CALL pb_acq(VkDevice d, VkSwapchainKHR s, uint64_t t, VkSe
 static int g_swappy_ok;   /* Swappy iniciado para la swapchain actual */
 #include <stdbool.h>
 #include <swappy/swappyVk.h>
+static VkDevice g_sw_dev;
+static int g_sw_fps;   /* FPS puestos en Swappy */
 static VkResult VKAPI_CALL pb_pres(VkQueue q, const VkPresentInfoKHR *pi) {
+    if (g_swappy_ok && g_sw_fps != pb_fps_objetivo()) {   /* p63 */
+        g_sw_fps = pb_fps_objetivo();
+        SwappyVk_setSwapIntervalNS(g_sw_dev, pi->pSwapchains[0], 1000000000ull / (unsigned)g_sw_fps);
+        printf("[menu] swappy: ahora a %d FPS\n", g_sw_fps);
+    }
     VkResult r = g_swappy_ok ? SwappyVk_queuePresent(q, pi) : g_vk_pres(q, pi);
     if (r == VK_SUBOPTIMAL_KHR) { g_subopt++; r = VK_SUCCESS; }
     if (r == VK_ERROR_DEVICE_LOST) pb_vk_perdido = 1;
@@ -501,7 +511,6 @@ static PFN_vkGetDeviceQueue g_vk_gdq;
 static PFN_vkCreateSwapchainKHR g_vk_csc;
 static PFN_vkDestroySwapchainKHR g_vk_dsc;
 static VkPhysicalDevice g_sw_fis;
-static VkDevice g_sw_dev;
 static VkResult VKAPI_CALL pb_cdev(VkPhysicalDevice f, const VkDeviceCreateInfo *ci, const VkAllocationCallbacks *a, VkDevice *d) {
     if (!swappy_on()) return g_vk_cdev(f, ci, a, d);
     typedef VkResult (VKAPI_PTR *FEnum)(VkPhysicalDevice, const char *, uint32_t *, VkExtensionProperties *);
@@ -543,7 +552,8 @@ static VkResult VKAPI_CALL pb_csc(VkDevice d, const VkSwapchainCreateInfoKHR *ci
         jobject act = (jobject)SDL_AndroidGetActivity();
         uint64_t refresco = 0;
         if (env && act && SwappyVk_initAndGetRefreshCycleDuration(env, act, g_sw_fis, d, *sc, &refresco)) {
-            SwappyVk_setSwapIntervalNS(d, *sc, 1000000000ull / (unsigned)pb_fps_objetivo());
+            g_sw_fps = pb_fps_objetivo();
+            SwappyVk_setSwapIntervalNS(d, *sc, 1000000000ull / (unsigned)g_sw_fps);
             SwappyVk_setAutoSwapInterval(false);   /* fijo: sin bajar solo a 24/20 FPS */
             SwappyVk_setAutoPipelineMode(false);
             g_swappy_ok = 1;
